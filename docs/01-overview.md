@@ -93,8 +93,8 @@ straight from its local engine — no network round trip through the log.
 - **The server is the only place that knows both.** It translates client
   requests into log entries, and committed log entries into engine writes.
 
-This separation is what makes the system testable: the engine has 56 unit +
-integration tests (run under ASan/TSan), Raft has a 13-scenario
+This separation is what makes the system testable: the engine has its own unit and
+integration tests (run under ASan/TSan), Raft has a
 partition-and-crash simulator (run under Go's race detector), and the server
 has real 3-node cluster tests over gRPC — each layer proven independently
 before composing them.
@@ -104,17 +104,15 @@ before composing them.
 - **Writes are linearizable.** Every write goes through the Raft log; a
   client acknowledgment means the write is committed on a majority and
   applied on the leader.
-- **Default reads are leader reads with a barrier** (apply catches up to the
-  commit index observed at the start of the read). This gives
-  read-your-writes and monotonic reads. In the rare window where a deposed
-  leader hasn't noticed a new election yet (bounded by one election timeout,
-  ≤ 500ms), it could serve a slightly stale value — full ReadIndex/leases
-  would close this and are noted as future work.
+- **Default reads are linearizable too.** The leader confirms with a majority
+  that it is still the leader, and waits until it has applied everything
+  committed by then (doc 04 §4). A leader that was cut off fails the read rather
+  than returning old data.
 - **`get-stale`** reads from any node with no checks: fastest, may lag.
 - **Durability floor**: Raft's log is fsync'd before commit. The engine's
   own writes are *not* fsync'd on apply — if a node crashes, the engine's
   WAL replays what it had, and anything newer is re-applied from the Raft
-  log (applies are idempotent — see doc 04).
+  log, or restored from the snapshot (applies are idempotent — see doc 04).
 
 ## 6. Where things live on disk
 
@@ -122,9 +120,10 @@ before composing them.
 data/node1/
 ├── engine/                 ← the C++ storage engine's world (doc 02)
 │   ├── CURRENT             which MANIFEST is live
-│   ├── MANIFEST-000007     log of file-level state changes
-│   ├── 000012.log          write-ahead log for the active memtable
-│   └── 000009.ldb ...      SSTables (the actual data), by level
+│   ├── LOCK                held while a process has the engine open
+│   ├── MANIFEST-7          log of file-level state changes
+│   ├── 12.log              write-ahead log for the active memtable
+│   └── 9.ldb ...           SSTables (the actual data), by level
 └── raft/                   ← Raft's world (doc 03)
     ├── meta.bin            current term, who we voted for, snapshot markers
     ├── log.bin             the replicated log (append-only)
@@ -145,6 +144,9 @@ make cluster-up     # 3 nodes on 127.0.0.1:7101-7103
 kill $(cat data/node2.pid)            # murder a node — cluster keeps working
 ./bin/lakectl get hello
 
+./scripts/run-cluster.sh 2            # bring it back, it catches up
+open http://127.0.0.1:8101            # and watch all of it
+
 make cluster-down
 ```
 
@@ -154,15 +156,15 @@ And the full test matrix: `make test`.
 
 | Layer | Metric | Result |
 |---|---|---|
-| Engine | writes with WAL (async) | ~460K ops/s |
-| Engine | reads from SSTables (warm cache) | ~1.2M ops/s |
-| Engine | full scan | ~12.6M entries/s |
-| Cluster (3 nodes) | replicated writes, 64 clients | ~40K ops/s, p50 1.4ms |
-| Cluster (3 nodes) | linearizable reads, 64 clients | ~72K ops/s, p50 0.6ms |
+| Engine | writes with WAL (async) | ~650K ops/s |
+| Engine | reads from SSTables (warm cache) | ~2.2M ops/s |
+| Engine | full scan | ~33M entries/s |
+| Cluster (3 nodes) | replicated writes, 64 clients | ~66K ops/s, p50 0.9ms |
+| Cluster (3 nodes) | linearizable reads, 64 clients | ~96K ops/s, p50 0.6ms |
 
 The cluster write number is the interesting one: a naive implementation
 (one fsync + one replication round *per command*) measured **169 ops/s** on
-the same hardware. Two changes got the 238× improvement — an append-only
+comparable hardware. Two changes made nearly all the difference — an append-only
 Raft log (doc 03 §7) and command batching (doc 04 §5). Keep those in mind
 as you read; they're good case studies of where distributed-system
 performance actually comes from.

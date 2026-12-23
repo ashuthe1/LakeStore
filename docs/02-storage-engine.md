@@ -57,8 +57,9 @@ Foundations used by everything (`types.h`, `util/`):
   `Corruption`. No exceptions across component boundaries.
 - **`coding.h`** — varint32/64 (small integers in 1–5 bytes) and fixed32/64
   little-endian encoders. All file formats are built from these.
-- **`crc32c.h`** — CRC32C checksums (table generated at startup). Every WAL
-  record is checksummed so recovery can detect a torn write from a crash.
+- **`crc32c.h`** — CRC32C checksums, using the CPU's instruction for it where
+  there is one. Every WAL record and every SSTable block is checksummed, so torn
+  writes and bit rot are detected instead of being read as data.
 
 ## 3. The most important idea: the InternalKey
 
@@ -123,10 +124,17 @@ block, they're zero-padded. This is exactly LevelDB's format, and it's what
 makes recovery robust: read blocks, verify each CRC, and on the first bad
 checksum — that's the torn tail of a crashed write — stop cleanly.
 
-**Group commit:** concurrent appenders queue up; the first becomes the
-*leader*, drains the whole queue, and does **one** `write()` for everyone
-(and one fsync if requested). Followers just wait on a condition variable.
-Ten threads writing concurrently ≈ the disk cost of one.
+The scan has to *stop* there, not skip ahead to the next block: applying later
+records without the damaged one would leave a hole in history. For the same
+reason, damage in a log that is followed by newer logs with data makes `Open`
+fail. A crash can't cause that, since each log is synced before the next one
+gets its first record.
+
+**Group commit** (in `DBImpl::Write`)**:** concurrent writers queue up; the first
+becomes the *leader*, merges the batches queued behind it (up to 1MB), and does
+**one** `write()` and one fsync for everyone, with the mutex released so that
+the next group can form meanwhile. The others just wait on a condition
+variable. Ten threads writing concurrently ≈ the disk cost of one.
 
 **What the DB puts in each record:** `[fixed64 sequence][fixed32 op_count]
 [operations]` — so recovery can restore not just the data but the exact
@@ -140,8 +148,8 @@ sequences than recovered ones, or they would be invisible to reads).
 Why a **skip list** (not a hash map or `std::map`)? It's sorted (needed for
 flushing and scans), O(log n), and — the real reason — supports **lock-free
 concurrent reads**. A reader walks `next` pointers (atomic loads with
-acquire semantics) while a writer links in new nodes (release stores under
-the DB mutex). Readers never take a lock; a half-visible node is never
+acquire semantics) while the one active writer links in new nodes (release
+stores). Readers never take a lock; a half-visible node is never
 observable because the bottom-level link is published last.
 
 Details worth knowing:
@@ -178,6 +186,7 @@ Written once by a flush or compaction, then only ever read.
   ├─────────────────┤
   │ footer (40B)    │  fixed64 ×4: filter/index handles + magic number
   └─────────────────┘
+  (every block is followed by its CRC32C)
 ```
 
 **Data blocks** (`block.cc`, `BlockBuilder` in `sstable_writer.cc`): entries
@@ -218,7 +227,10 @@ walk the index, lazily load one data block at a time.
 - **Table cache** — an LRU of *open file handles* + their parsed index and
   bloom filter. Without it, every Get would `open()` a file and re-read its
   index. Also `shared_ptr`-based: compaction can delete a file while an
-  iterator still reads the old one safely.
+  iterator still reads the old one safely. The file itself stays on disk as long
+  as any `Version` in use lists it (`RemoveObsoleteFiles` asks the versions
+  handed out earlier, not only the current one). Without that, a read could pick
+  a file from its version and find it gone by the time it opened it.
 
 ### 4.5 Manifest & Version — the file-level metadata (`db/manifest.*`)
 
@@ -240,7 +252,11 @@ which key range". That must survive restarts too.
   atomically (write temp → fsync → rename) — the classic pattern for
   atomically switching between metadata generations.
 - On every open, a fresh manifest is started with a full **snapshot** of the
-  current Version (so old manifests can be deleted and replay stays short).
+  current Version (so old manifests can be deleted and replay stays short). The
+  snapshot is a single record, synced before `CURRENT` points to it, so there is
+  no moment at which a crash could leave half a state behind.
+- If `CURRENT` names a manifest that isn't there, `Open` fails. Treating that as
+  an empty database would delete every table as unreferenced.
 
 One boundary rule worth knowing (`Version::GetOverlappingInputs` /
 `FindFileInLevel`): "does file F contain key K" is decided on **user keys
@@ -256,7 +272,8 @@ Two kinds:
   sorted L0 file. L0 files can overlap each other (each is just a memtable
   dump).
 - **Major** (`DoMajorCompaction`): pick a level (L0 when it hits 4 files;
-  L≥1 when its total bytes exceed `10MB × 10^(L-1)`), take its files plus
+  L≥1 when its total bytes exceed `10MB × 10^(L-1)`), take all of L0, or the
+  next file in key order of a deeper level, plus
   every overlapping file in the next level, merge-sort them all
   (`MergingIterator` — a min-heap over per-file iterators, heap-ordered by
   the internal comparator so newest versions pop first), and write fresh
@@ -270,6 +287,10 @@ While merging, `Compaction::ShouldDrop` discards:
   value for that key — drop the tombstone too early and the old value
   "resurrects". (The check is conservative: file-range overlap in deeper
   levels keeps the tombstone.)
+
+A read error in an input aborts the compaction and keeps the inputs. The merge
+also looks up now and then to see whether a memtable is waiting, and flushes it
+in between, because that is what writers are blocked on.
 
 The result of a compaction is just a VersionEdit (delete inputs, add
 outputs) — logged to the manifest, then the input files are unlinked.
@@ -290,12 +311,13 @@ unbounded numbers of overlapping L0 files.
 ```
 Put("k","v")
  → encode into WriteBatch payload: [type][klen][k][vlen][v]
- → lock; MakeRoomForWrite (maybe wait / maybe rotate memtable, §5.3)
- → allocate sequence numbers (last_sequence += op_count)
+ → lock; join the writer queue; wait to be first, or to be served by the first
+ → MakeRoomForWrite (maybe wait / maybe rotate memtable, §5.3)
+ → merge the batches queued behind, assign sequence numbers; unlock
  → WAL.AppendRecord([seq][count][payload])       ── sequential disk write
      (opts.sync ⇒ fsync; opts.disable_wal ⇒ skipped)
  → decode payload, insert each op into the SkipList with its sequence
- → unlock; return OK
+ → lock; publish last_sequence (now readers see it); wake the group; return OK
 ```
 
 ### 5.2 Get
@@ -335,12 +357,13 @@ log is garbage.
 ### 5.4 Crash recovery / reopen (`DBImpl::Open`)
 
 ```
+0. lock the LOCK file, or fail if another process has the directory open
 1. read CURRENT → replay MANIFEST-N → rebuild Version + counters
      (now we know every SSTable, the last sequence, and the WAL boundary)
 2. replay every .log file ≥ the boundary into a fresh memtable,
      restoring original sequence numbers; last_sequence = max seen
-3. flush that memtable to L0 immediately; log a new WAL boundary
-4. start a fresh manifest (full snapshot) + fresh WAL
+3. start a fresh WAL, flush that memtable to L0
+4. start a fresh manifest with the resulting state and the new WAL boundary
 5. delete obsolete files: old logs, old manifests, unreferenced .ldb files
 ```
 
@@ -363,6 +386,9 @@ Skip rules: entries newer than the snapshot; older versions of a user key
 already emitted; every version at or below a tombstone. The iterator pins
 its memtables/Version/table readers via shared_ptrs, so it stays valid and
 consistent no matter what flushes or compactions happen meanwhile.
+
+If a table can't be read, the iterator ends and `status()` says why. Every
+caller has to check it, or a disk error would look like the end of the data.
 
 ### 5.6 Lifecycle of a deleted key (the full story)
 
@@ -398,5 +424,7 @@ return `NULL` on success or a `malloc`'d error string (free with
   buffer so everything flushes and compacts: reopen chains, WAL cleanup,
   tombstones across flushes, snapshot-stable iterators, a 4-writer/3-reader/
   1-scanner concurrent stress test, 10k-key mixed workloads.
-- The whole suite also runs clean under **AddressSanitizer** and
-  **ThreadSanitizer** (`build-asan/`, `build-tsan/` CMake configs).
+- `regression_test.cc` — one test per bug that review turned up: corrupted
+  blocks, missing manifests, damaged logs, double opens, pinned files.
+- The whole suite also runs clean under **AddressSanitizer**, **UBSan** and
+  **ThreadSanitizer**.

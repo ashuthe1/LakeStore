@@ -64,10 +64,16 @@ the process dies between two syscalls. On `Apply`: `index ≤ lastApplied` →
 skip silently. On startup: read the marker back from the engine — that's
 the whole recovery protocol.
 
+**No gaps.** An entry that isn't the direct successor of the last applied one is
+an error, and so is a failed engine write. The node then stops: skipping an entry
+would leave it silently different from the others for good.
+
 **No double-fsync.** The engine write uses `sync=false`. Durability already
-happened — in the Raft log, *before* commit. If the node crashes, whatever
-the engine's own WAL didn't capture is simply re-applied from the Raft log
-(idempotently). One durable log in the system, not two.
+happened — in the Raft log, *before* commit. If the node crashes, whatever the
+engine's own WAL didn't capture is simply re-applied from the Raft log. The log
+is compacted, though, so on boot `NewNode` compares the engine with the stored
+snapshot and restores it first if it is older. That also covers a crash in the
+middle of installing a snapshot.
 
 The `\x00` prefix marks a reserved key namespace: the server rejects user
 keys starting with a zero byte, and `Scan` filters them out.
@@ -81,7 +87,8 @@ keys starting with a zero byte, and `Scan` filters them out.
 2  kvService.Put validates, hands the command to propose()
 3  the proposer goroutine batches it with concurrent commands (§5)
    and calls raft.Start(batch) → assigned log index i, term t
-4  the proposer registers a waiter: index i → [response channels]
+4  the proposer registers a waiter: index i → [response channels],
+   holding waitMu across Start so that entry i can't be applied before that
 5  Raft replicates; entry i commits; applyLoop receives it
 6  FSM.Apply writes the batch + marker into the engine
 7  notifyWaiters(i): every batched client gets its answer.
@@ -99,28 +106,26 @@ through elections. Timeouts (default 5s) cover the no-quorum case.
 
 ### Read path (`Get`)
 
-Reads don't go through the log (that would double every read's latency).
-Instead, `linearizableRead()` runs a **read barrier** on the leader:
+Reads don't go through the log (that would cost an fsync each). Instead,
+`readBarrier()` runs on the leader:
 
 ```
 1  am I the leader? no → redirect
-2  readIndex = my commitIndex          (everything acknowledged so far)
-3  wait until fsm.lastApplied ≥ readIndex
-4  still the leader? no → redirect
-5  read from the local engine
+2  raft.ReadIndex: note the commit index, wait for a majority to acknowledge
+   a message sent after this point (doc 03 §4)
+3  wait until the FSM has applied through that index
+4  read from the local engine
 ```
 
-Why this works: any acknowledged write has index ≤ commitIndex, and step 3
-guarantees the local view includes it — so you always read your own writes,
-and reads are monotonic. The honest caveat (also in doc 01): between steps
-4 and 5 a partition could depose us without our knowledge for up to one
-election timeout; a full ReadIndex round (confirming leadership with a
-majority heartbeat) or leader leases would close that window — documented
-future work. `Get` with `allow_stale` (CLI: `get-stale`) skips all of it and
-reads any node's local view.
+Any write acknowledged before the read began has an index ≤ the one from step 2,
+and the majority's answer proves no other leader could have committed anything
+newer by then. A leader on the wrong side of a partition never gets that answer,
+so it fails the read instead of returning old data. `Get` with `allow_stale`
+(CLI: `get-stale`) skips all of it and reads one node's local view.
 
 `Scan` uses the same barrier, then iterates the engine (which is itself a
-consistent MVCC snapshot — doc 02 §5.5) skipping reserved keys.
+consistent MVCC snapshot — doc 02 §5.5) skipping reserved keys. Responses stop at
+10,000 pairs or 8MB; the client library asks for the rest.
 
 ## 5. Batching — where the throughput comes from
 
@@ -130,7 +135,7 @@ fsync, serially. The fix is one idea applied at two layers:
 
 **Proposal batching (`server/server.go: proposer()`).** Client commands go
 into a channel; a single goroutine takes one, then drains whatever else is
-queued (up to 512), encodes them all into **one** Raft entry, and registers
+queued (up to 512 commands or 1MB), encodes them all into **one** Raft entry, and registers
 one waiter group for all of them. 64 concurrent clients → a handful of
 entries per round instead of 64. Amortization: one append, one fsync, one
 AppendEntries round for the lot. This is the same group-commit shape as the
@@ -140,8 +145,15 @@ every layer of a storage system.
 **Append-only Raft log** (doc 03 §7) so each of those entries costs an
 append, not a full-state rewrite.
 
-Result on the same hardware: **~40,000 writes/s, p50 1.4ms** (238×), and
-~72,000 barrier reads/s. The FSM applies a batched entry as one atomic
+Result: **~66,000 writes/s, p50 0.9ms** with 64 clients, and ~96,000 linearizable
+reads/s.
+
+The batching is easy to break by accident. Checking `raft.GetState()` for every
+incoming proposal looks harmless, but it waits for Raft's lock, which is held
+during the fsync, so nothing can queue up meanwhile. That alone cut throughput
+almost in half, which is why `IsLeader()` reads an atomic instead.
+
+ The FSM applies a batched entry as one atomic
 engine `WriteBatch`, so batching also *reduces* engine work.
 
 `Command` encoding (`server/command.go`) is deliberately trivial:
@@ -153,32 +165,31 @@ endian lengths. A zero-length entry payload is a Raft leader no-op (doc 03
 
 Every `SnapshotThreshold` (default 8192) applied entries, `maybeSnapshot`:
 
-1. `FSM.SnapshotBytes()` — iterate the engine (a stable MVCC snapshot even
-   while writes continue) and serialize all pairs + the applied index.
-2. `raft.Snapshot(appliedIndex, bytes)` — Raft persists it and drops the
-   log prefix (doc 03 §5).
+1. `FSM.BeginSnapshot()` — open an iterator, which is a stable MVCC snapshot, and
+   note the applied index. This is quick, and entries keep being applied while a
+   goroutine serializes the pairs.
+2. `raft.Snapshot(index, bytes)` — Raft persists it and drops the log prefix
+   (doc 03 §5).
 
 When a follower is behind the compaction horizon, Raft ships that blob via
-InstallSnapshot and it arrives on the follower's applyCh as a snapshot
-message. `FSM.Restore` then **replaces** its state: close the engine, wipe
-its directory, reopen fresh, write all pairs + marker in one batch. Wiping
-matters — a key deleted since the follower went dark must not survive the
-restore. Stale snapshots (index ≤ lastApplied) are ignored, which also makes
-the snapshot/command ordering on applyCh safe.
+InstallSnapshot, streamed in 1MB chunks, and it arrives on the follower's
+applyCh as a snapshot message, always before the entries that come after it.
+`FSM.Restore` then **replaces** its state: close the engine, wipe its directory,
+reopen fresh, write all pairs, and the marker last. Wiping matters — a key
+deleted since the follower went dark must not survive the restore. Reads wait
+for the swap (`FSM.mu`); otherwise they'd be using an engine that was just freed.
 
-Honest limitation: the snapshot is one in-memory blob and one RPC (send/recv
-caps set to 64MB) — fine for this project's scale; a production system
-streams chunks.
+Honest limitation: the snapshot is one blob in memory on both ends.
 
 ## 7. Failure scenarios, end to end
 
 | Scenario | What happens |
 |---|---|
 | **Follower dies** | Nothing visible. Leader commits with the remaining majority; the dead node's replicator just fails quietly. On restart it reloads engine + raft state and the leader streams the missing entries (or a snapshot). Verified: `TestClusterNodeRestartCatchesUp`, `TestClusterSnapshotCatchUp`. |
-| **Leader dies** | Clients see errors for ~½ second; a follower wins the election, appends its no-op, and the client library re-discovers the leader and retries. No acknowledged write is lost. Verified: `TestClusterLeaderFailover` (and live: kill -9 on a real cluster mid-benchmark). |
+| **Leader dies** | Clients see errors for ~½ second; a follower wins the election, appends its no-op, and the client library re-discovers the leader and retries. No acknowledged write is lost. Verified: `TestClusterLeaderFailover`. |
 | **In-flight write during leader death** | If it committed → it survives (new leader must have it, doc 03 §3). If not → the waiter gets a term mismatch or timeout → client retries against the new leader. |
 | **Whole cluster restarts** | Each node: engine recovers (doc 02 §5.4), raft reloads meta+log+snapshot, FSM re-applies any log suffix beyond its marker, election, business as usual. Verified: `TestClusterFullRestartDurability`. |
-| **Network partition** | Minority side (even with the old leader on it): accepts nothing durable — writes time out. Majority side elects, continues. On heal: doc 03 §8, divergent entries truncated. |
+| **Network partition** | Minority side (even with the old leader on it): commits nothing. Within a second the old leader steps down and refuses requests, and it never answers a consistent read in the meantime (`TestReadsStayLinearizableThroughPartitions`). Majority side elects, continues. On heal: doc 03 §8, divergent entries truncated. |
 | **Node crashes mid-apply** | Raft log has the entry (it committed); the engine batch either fully landed (marker says applied → skipped on replay) or didn't (marker unchanged → re-applied). The atomic marker is the linchpin. |
 
 ## 8. The server binary, client, and CLI
@@ -195,21 +206,15 @@ streams chunks.
   runs a concurrent load generator and reports throughput + p50/p95/p99.
 - **`scripts/run-cluster.sh` / `stop-cluster.sh`** — local 3-node cluster
   (ports 7101–7103, data + logs + pidfiles under `./data`); wrapped by
-  `make cluster-up` / `cluster-down`. Set `WRITE_BUFFER=262144` to make
-  engine flushes frequent enough to watch.
-- **Inspector UI** (`server/debug.go` + `server/ui/`) — every node can serve
-  a debug page (`--debug-listen`, ports 8101–8103 locally) with: compaction
-  pressure gauges (memtable fill, L0 count, level budgets, raft-log growth
-  toward the snapshot threshold), the decoded Raft log, memtable contents,
-  SSTable physical structure (block map + bloom filter statistics), and a
-  typed decoder for **every file on disk** — engine WALs, SSTables,
-  MANIFEST, CURRENT, raft log/meta/snapshot. It also has an operations bar
-  (single PUT/GET/DEL and a bulk load generator) that drives the node's
-  normal propose→apply pipeline with automatic leader redirect. Inspection
-  paths pin state exactly like a normal read and bypass the block cache, so
-  watching a node under load changes nothing; the write controls exist only
-  on this optional localhost listener. JSON endpoints: `/api/state`,
-  `/api/file?dir=&name=`, `POST /api/op`, `POST /api/load`.
+  `make cluster-up` / `cluster-down`. Both take node IDs to act on single nodes.
+- **Inspector** (`server/debug.go`, `server/history.go`, `server/ui/`) — a debug
+  page on `--debug-listen`, described in the README. Raft reports events to
+  `Node.observe`. The notable ones go to a timeline, and per-entry progress goes
+  to a ring buffer from which the trace of a single write is put together
+  afterwards. Faults are injected in the transport (`faults`), below Raft, so
+  Raft can't tell them from a real partition. Writes take the normal path.
+  Requests from other origins are refused, since any website could otherwise
+  reach a server on localhost.
 
 ## 9. Testing this layer (`server/integration_test.go`)
 
@@ -218,18 +223,20 @@ C++ engine and gRPC listener on a random port, talking over actual sockets:
 CRUD + ordered scans, replication convergence on all three engines, leader
 failover with data-survival checks, follower restart catch-up, full-cluster
 restart durability, snapshot-based catch-up (threshold lowered to 64 to
-force it), and stale reads from every node. Plus unit tests for the cgo
+force it), and stale reads from every node. `regression_test.go` adds partitions,
+reads during a snapshot install, a node booting with an engine older than its
+snapshot, and more. Plus unit tests for the cgo
 binding (`engine/engine_test.go`): CRUD, batches+reopen durability,
 iterators, empty values.
 
 ## 10. If you extend this — the natural next steps
 
-1. **ReadIndex or leader leases** — close the stale-read window (§4).
-2. **PreVote** — stop rejoining nodes from inflating terms (doc 03 §8).
-3. **Membership changes** — joint consensus, so nodes can be added/removed
-   live instead of the static `--peers` list.
-4. **Chunked snapshot streaming** — replace the single-RPC blob.
-5. **Client sessions + request IDs** — exactly-once semantics for client
-   retries (today a timed-out-but-actually-committed write that the client
-   retries applies twice; for a pure KV overwrite that's benign, but it
-   matters the moment you add counters or transactions).
+1. **Client sessions + request IDs** — exactly-once semantics for client
+   retries. Today a write that timed out but did commit is applied again when the
+   client retries it, which can overwrite another client's write in between.
+2. **Membership changes** — so nodes can be added and removed live instead of
+   through the static `--peers` list.
+3. **Snapshots from SSTables** — ship the engine's files instead of a serialized
+   copy of all pairs, so that nothing has to fit in memory.
+4. **Leader leases** — consistent reads without a round trip, at the price of
+   trusting clocks.

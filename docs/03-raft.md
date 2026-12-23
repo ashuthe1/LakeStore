@@ -31,7 +31,8 @@ out" by a group that didn't know it.
 
 ## 2. The moving parts
 
-Every node is in one of three states:
+Every node is in one of three states (plus a short stop between follower and
+candidate, see PreVote in §3):
 
 ```
                  times out, starts election        wins majority vote
@@ -64,6 +65,16 @@ the leader died:
 3. Majority of votes → leader. Higher term seen → step down. Timeout with no
    winner (split vote) → new randomized timeout, try again with term+1.
    Randomization makes repeated splits improbable.
+
+**PreVote.** Before step 1 a node asks the others whether they *would* vote for
+it, without touching its term (`startPreVote`, state `PreCandidate`). They say no
+if they have heard from a leader recently. Without this, a node that was cut off
+keeps raising its term, and when it returns that term deposes a leader that was
+doing fine.
+
+**Stepping down.** A leader that hasn't heard from a majority for a second
+becomes a follower again (`tick`). It couldn't commit anything anyway, and its
+clients find out sooner.
 
 **The election restriction (§5.4.1)** — the one non-obvious rule: a node
 refuses to vote for a candidate whose log is *less up-to-date* than its own
@@ -117,6 +128,13 @@ jump the whole term in one step (`ConflictTerm`/`ConflictIndex` in
 - Replication counting uses `matchIndex` sorted across peers; the median is
   what a majority provably stores (`maybeAdvanceCommit`).
 
+**Reads.** A leader can't just answer a read from its own state: it may have been
+replaced without knowing. `ReadIndex` notes the commit index, waits until a
+majority has acknowledged a message sent *after* the read arrived, and only then
+lets the read go ahead once that index is applied. It also waits until an entry
+of the current term is committed, because a new leader may not know yet how far
+its predecessor got. All reads waiting at the same time share the round trip.
+
 ## 5. Log compaction & snapshots
 
 The log grows forever; replaying a year of writes on restart is absurd. So
@@ -131,21 +149,25 @@ drops every entry ≤ N. Two consequences:
   the snapshot and continues from index N. (In LakeStore the snapshot is a
   serialized dump of the KV state — doc 04 §6.)
 
+A few entries below the snapshot stay in the log (`WithTrailingLogs`), so a
+follower that missed a moment doesn't have to download everything. That means
+the log can reach further back than the snapshot index: `baseIndex` is where the
+log starts, `snapshot.Index` what the snapshot covers.
+
 ## 6. How this implementation is structured (`raft.go`)
 
 One mutex guards all state. Four kinds of goroutines cooperate:
 
 ```
-ticker (every 20ms)         — follower/candidate: election deadline passed → startElection
-                              leader: 75ms since last heartbeat → signal replicators
-replicator (one per peer)   — sleeps on a condition variable; woken by Start()
-                              or the ticker; pushes AppendEntries (or a snapshot
-                              if the peer is behind the compaction horizon);
-                              keeps sending while there's more; on failure just
-                              waits for the next heartbeat tick (built-in retry
-                              + backoff, no hot loops)
-applier                     — sleeps until commitIndex > lastApplied; delivers
-                              committed entries **in order** on applyCh
+ticker (every 20ms)         — follower/candidate: election deadline passed → startPreVote
+                              leader: heartbeat every 75ms; step down without a majority
+replicator (one per peer)   — sleeps until needsSend(): new entries, a waiting
+                              read, or a heartbeat; pushes at most 1MB per
+                              AppendEntries (or a snapshot if the peer is behind
+                              the compaction horizon); after a failure only
+                              heartbeats go out until one gets through
+applier                     — the only sender on applyCh: delivers snapshots and
+                              committed entries strictly **in order**
 RPC handlers                — HandleRequestVote / HandleAppendEntries /
                               HandleInstallSnapshot, called by the transport
 ```
@@ -162,7 +184,7 @@ Design points worth explaining to someone reading the code:
   term? not killed? — because the world may have changed. Stale replies are
   simply dropped.
 - **Log indexing with a moving floor.** After compaction the in-memory log
-  starts at `lastSnapshotIndex+1`; helpers (`termAt`, `entriesFrom`)
+  starts at `baseIndex+1`; helpers (`termAt`, `entriesFrom`)
   translate logical indexes so the rest of the code never does slice
   arithmetic.
 - **Interfaces at the edges.** `Transport` (send the three RPCs) and
@@ -189,15 +211,15 @@ raft/log.bin       the entries — appended constantly
                    → append-only file: [4B len][4B CRC32C][gob(entry)]...
                    → appending N entries = one write + one fsync
                    → truncation (conflict repair) or compaction = atomic rewrite (rare)
-raft/snapshot.bin  opaque snapshot bytes — atomic rewrite
+raft/snapshot.bin  index, term and CRC32C, then opaque snapshot bytes — atomic rewrite
 ```
 
-Recovery (`Load`) reads records until EOF or the first bad CRC — a torn
-final record from a crash mid-append is detected and dropped, exactly like
-the engine's WAL. If a crash lands between the snapshot files and the log
-rewrite, `restore()` reconciles: drop log entries the snapshot already
-covers; if there's a gap, drop the suffix (it's committed data — it
-re-replicates from the leader harmlessly).
+Recovery (`Load`) reads records until EOF or the first bad CRC, and **truncates
+the file there**. Just ignoring a torn record isn't enough: new entries would be
+appended after it, and the next recovery would stop at the damage and lose them
+even though they had been acknowledged. If a crash lands between the snapshot
+files and the log rewrite, `restore()` reconciles: it drops log entries the
+snapshot already covers, and the whole log if it disagrees with the snapshot.
 
 Durability knob: plain `fsync(2)` by default; `LAKESTORE_FULLFSYNC=1` opts
 into macOS `F_FULLFSYNC` (power-loss-proof, ~10× slower) — the same
@@ -227,10 +249,9 @@ by `TestRejoinWithDivergentLog` and `TestBackup` (50-entry divergences).
 leader's `nextIndex` probing finds where its log ends and streams the rest —
 or InstallSnapshot if the gap was compacted away.
 
-**Term inflation (known quirk).** A partitioned node keeps timing out and
-incrementing its term; on rejoin its inflated term forces one harmless
-re-election. The standard fix (PreVote) is deliberately out of scope and
-noted in the README.
+**A node returns from a partition.** Thanks to PreVote its term is the same as
+when it left, so it just starts following the leader again
+(`TestRejoiningNodeDoesNotDisruptLeader`).
 
 ## 9. How it's tested (`harness_test.go`, `raft_test.go`)
 
@@ -242,11 +263,13 @@ storage. A collector drains every node's applyCh and asserts the core
 invariant on every delivery: *no two nodes ever apply different commands at
 the same index*.
 
-The 13 scenarios (modeled on MIT 6.824's grader): initial election,
+The scenarios (modeled on MIT 6.824's grader): initial election,
 re-election, no leader without quorum, basic agreement, agreement with a
 failed follower, *no* agreement without a majority (and recovery after),
 concurrent proposals, divergent-log repair, 50-entry backup/repair,
 persistence across full-cluster restarts, agreement under an unreliable
 network, snapshot compaction, InstallSnapshot catch-up, and
 leader-completeness across crash-restart cycles. All run under `go test
--race`, repeatedly.
+-race`, repeatedly. `regression_test.go` adds one test for each subtle bug found
+later, such as a snapshot overtaken by the entries that follow it, or a commit
+index advanced past what the leader had verified.

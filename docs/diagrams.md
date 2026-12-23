@@ -13,7 +13,7 @@ flowchart TB
         ITER["NewIterator — snapshot scan"]
     end
 
-    subgraph CORE["DBImpl — orchestrator: mutex, sequence numbers, write stalls"]
+    subgraph CORE["DBImpl — orchestrator: group commit, sequence numbers, write stalls"]
         WB["WriteBatch encoder<br/>seq | op count | ops"]
         LK["LookupKey<br/>(user_key, snapshot seq)"]
         DBI["DBIter — MVCC collapse:<br/>skip old versions and tombstones"]
@@ -25,7 +25,7 @@ flowchart TB
     end
 
     subgraph DURABILITY["Durability"]
-        WAL["WAL — 32KB blocks, CRC32C,<br/>group commit"]
+        WAL["WAL — 32KB blocks, CRC32C"]
         LOGF[("N.log files<br/>(one per memtable)")]
     end
 
@@ -90,8 +90,8 @@ flowchart TB
     subgraph NODE1["lakestored — node 1 (leader)"]
         KV["gRPC KV service<br/>Put / Get / Delete / Scan / Status"]
         PROP["Proposer<br/>batches concurrent commands<br/>into ONE Raft entry"]
-        RB["Read barrier<br/>leader check + wait until<br/>lastApplied ≥ commitIndex"]
-        RAFT1["Raft core<br/>election · replication · commit ·<br/>no-op on election · snapshots"]
+        RB["Read barrier (ReadIndex)<br/>majority confirms leadership,<br/>wait until applied ≥ commit index"]
+        RAFT1["Raft core<br/>PreVote · election · replication ·<br/>commit · ReadIndex · snapshots"]
         RSTORE[("raft/<br/>meta.bin · log.bin (append-only,<br/>CRC-framed) · snapshot.bin")]
         APPLY["applyLoop<br/>consumes committed entries,<br/>notifies waiting clients"]
         FSM["FSM — idempotent apply:<br/>applied-index marker written in<br/>the same atomic engine batch"]
