@@ -382,7 +382,7 @@ func TestInspectorEndpoints(t *testing.T) {
 		DebugAddr:         addrs[1],
 		Peers:             peers,
 		DataDir:           t.TempDir(),
-		SnapshotThreshold: 50, // force a raft snapshot so its viewer is testable
+		SnapshotThreshold: 12, // past the first ten puts, reached by the ones after
 		EngineOptions:     &engine.Options{WriteBufferSize: 16 * 1024},
 		Logger:            log.New(os.Stderr, "[inspect] ", 0),
 	})
@@ -510,10 +510,16 @@ func TestInspectorEndpoints(t *testing.T) {
 		t.Fatalf("op del failed: %d %v", code, out)
 	}
 
-	// Load generator: enough entries to cross the snapshot threshold and
-	// (with the tiny write buffer) force at least one memtable flush.
+	// Load generator: with the tiny write buffer, enough for a memtable flush.
 	if code, out := postJSON("/api/load", `{"n":300,"value_size":200}`); code != 200 || out["ok"] != true {
 		t.Fatalf("load failed: %d %v", code, out)
+	}
+
+	// Snapshots are written in the background.
+	for deadline := time.Now().Add(5 * time.Second); node.rf.Debug(0).SnapshotIndex == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no raft snapshot was taken")
+		}
 	}
 
 	// File viewers: engine WAL, SSTable, MANIFEST, CURRENT, raft files.

@@ -12,6 +12,7 @@ namespace lakestore {
 namespace {
 
 constexpr size_t kMaxValuePreview = 128;  // bytes of a value shown per entry
+constexpr size_t kMaxVersionsPerKey = 3;  // memtable versions listed per key
 constexpr size_t kMaxSSTEntries = 5000;   // SSTable entries listed per dump
 constexpr size_t kMaxWALRecords = 2000;   // WAL records listed per dump
 
@@ -41,9 +42,14 @@ void AppendMemTableJSON(std::string* out, const MemTable* mem, size_t max_entrie
     json::KV(out, "memory_bytes", mem->ApproximateMemoryUsage());
     out->append(",\"entries\":[");
     std::unique_ptr<Iterator> it(mem->NewIterator());
-    size_t listed = 0;
+    size_t listed = 0, versions = 0;
+    std::string last_key;
     if (max_entries > 0) it->SeekToFirst();
     for (; listed < max_entries && it->Valid(); it->Next()) {
+        Slice user_key = ExtractUserKey(it->key());
+        versions = user_key == Slice(last_key) ? versions + 1 : 1;
+        if (versions > kMaxVersionsPerKey) continue;
+        last_key = user_key.ToString();
         if (listed++ > 0) out->append(",");
         AppendEntry(out, it->key(), it->value());
     }

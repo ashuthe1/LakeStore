@@ -243,10 +243,7 @@ func (n *Node) Failed() <-chan error { return n.failed }
 
 func (n *Node) Addr() string { return n.listener.Addr().String() }
 
-func (n *Node) IsLeader() bool {
-	_, isLeader := n.rf.GetState()
-	return isLeader
-}
+func (n *Node) IsLeader() bool { return n.rf.IsLeader() }
 
 // --- Apply loop ---
 

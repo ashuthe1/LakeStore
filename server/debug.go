@@ -119,7 +119,11 @@ func (n *Node) startDebugServer(addr string) error {
 		return err
 	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /", http.FileServerFS(ui))
+	files := http.FileServerFS(ui)
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		files.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("GET /api/state", n.handleState)
 	mux.HandleFunc("GET /api/explain", n.handleExplain)
 	mux.HandleFunc("GET /api/sst", n.handleSSTable)
@@ -510,6 +514,7 @@ func (n *Node) handleDebugLoad(w http.ResponseWriter, r *http.Request) {
 
 	var wg sync.WaitGroup
 	var next, done, failed atomic.Int64
+	var lastErr atomic.Value
 	for range min(64, req.N) {
 		wg.Add(1)
 		go func() {
@@ -529,6 +534,7 @@ func (n *Node) handleDebugLoad(w http.ResponseWriter, r *http.Request) {
 				}
 				if err != nil {
 					failed.Add(1)
+					lastErr.Store(err.Error())
 				} else {
 					done.Add(1)
 				}
@@ -543,6 +549,7 @@ func (n *Node) handleDebugLoad(w http.ResponseWriter, r *http.Request) {
 		"requested":   req.N,
 		"written":     done.Load(),
 		"failed":      failed.Load(),
+		"error":       lastErr.Load(),
 		"duration_ms": elapsed.Milliseconds(),
 		"ops_per_sec": int(float64(done.Load()) / elapsed.Seconds()),
 	})

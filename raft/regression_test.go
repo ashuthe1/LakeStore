@@ -22,6 +22,15 @@ func (silentTransport) InstallSnapshot(uint64, *InstallSnapshotArgs) (*InstallSn
 	return nil, errUnreachable
 }
 
+func waitDelivered(t *testing.T, rf *Raft, index uint64) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); rf.delivered.Load() < index; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("delivered %d of %d", rf.delivered.Load(), index)
+		}
+	}
+}
+
 func TestAppendAfterTornTailIsNotLost(t *testing.T) {
 	dir := t.TempDir()
 	fs, err := NewFileStorage(dir)
@@ -141,6 +150,7 @@ func TestSnapshotDuringBacklogDelivery(t *testing.T) {
 	for i := 1; i <= 50; i++ {
 		<-ch
 	}
+	waitDelivered(t, rf, 50)
 	if err := rf.Snapshot(50, []byte("s")); err != nil {
 		t.Fatalf("snapshot of an entry the state machine already applied was refused: %v", err)
 	}
@@ -240,6 +250,10 @@ func TestTrailingLogsAvoidSnapshotForSmallLag(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		last, _, _ = rf.Start([]byte("x"))
 	}
+	if err := rf.Snapshot(last+1, []byte("state")); err == nil {
+		t.Fatal("snapshot of an entry that doesn't exist was accepted")
+	}
+	waitDelivered(t, rf, last)
 	if err := rf.Snapshot(last, []byte("state")); err != nil {
 		t.Fatal(err)
 	}

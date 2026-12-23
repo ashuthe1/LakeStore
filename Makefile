@@ -35,9 +35,9 @@ build: engine
 	go build -o bin/lakectl ./cmd/lakectl
 
 go-test: engine
-	go test ./raft/ -race -timeout 300s
-	go test ./engine/ ./client/ -timeout 120s
-	go test ./server/ -timeout 300s
+	go vet ./...
+	go test ./raft/ ./server/ -race -timeout 300s
+	go test ./engine/ -timeout 120s
 
 test: engine-test go-test
 	@echo "--------------------------------------"

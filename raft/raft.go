@@ -16,6 +16,7 @@ import (
 	"math/rand"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -218,9 +219,11 @@ type Raft struct {
 	snapshot  SnapshotMeta
 
 	state         State
+	leading       atomic.Bool // state == Leader, readable without the lock
 	commitIndex   uint64
 	lastApplied   uint64
-	leaderID      uint64 // 0 = unknown
+	delivered     atomic.Uint64 // like lastApplied, but updated within a batch
+	leaderID      uint64        // 0 = unknown
 	leaderContact time.Time
 
 	peers   map[uint64]*peerState
@@ -286,6 +289,7 @@ func (rf *Raft) Kill() {
 		return
 	}
 	rf.killed = true
+	rf.leading.Store(false)
 	close(rf.done)
 	rf.failReads()
 	rf.applyCond.Broadcast()
@@ -415,6 +419,7 @@ func (rf *Raft) restore() error {
 
 	rf.commitIndex = rf.baseIndex
 	rf.lastApplied = rf.baseIndex
+	rf.delivered.Store(rf.baseIndex)
 	return nil
 }
 
@@ -509,6 +514,10 @@ func (rf *Raft) GetState() (uint64, bool) {
 	defer rf.mu.Unlock()
 	return rf.currentTerm, rf.state == Leader
 }
+
+// IsLeader is GetState without waiting for the lock, which is held while
+// entries are synced to disk.
+func (rf *Raft) IsLeader() bool { return rf.leading.Load() }
 
 func (rf *Raft) State() State {
 	rf.mu.Lock()
@@ -619,8 +628,9 @@ func (rf *Raft) Debug(maxEntries int) DebugInfo {
 
 // --- Snapshots ---
 
-// Snapshot stores the state machine's serialized state through index and
-// compacts the log below it, minus the trailing entries.
+// Snapshot stores the state machine's serialized state through index, which
+// must have been delivered to it, and compacts the log below it except for the
+// trailing entries.
 func (rf *Raft) Snapshot(index uint64, data []byte) error {
 	rf.snapMu.Lock()
 	defer rf.snapMu.Unlock()
@@ -628,13 +638,12 @@ func (rf *Raft) Snapshot(index uint64, data []byte) error {
 	rf.mu.Lock()
 	term, ok := rf.termAt(index)
 	stale := index <= rf.snapshot.Index
-	commit := rf.commitIndex
 	rf.mu.Unlock()
 	if stale {
 		return nil
 	}
-	if index > commit || !ok {
-		return fmt.Errorf("raft: cannot snapshot index %d (commit %d)", index, commit)
+	if delivered := rf.delivered.Load(); index > delivered || !ok {
+		return fmt.Errorf("raft: cannot snapshot index %d, only %d were delivered", index, delivered)
 	}
 
 	// Writing the data can take a while. Heartbeats must keep flowing.
@@ -657,7 +666,7 @@ func (rf *Raft) Snapshot(index uint64, data []byte) error {
 		rf.persistMeta()
 		rf.persistRewrite()
 	}
-	rf.emit(EventSnapshot, index, 0, fmt.Sprintf("%d bytes, log now starts at %d", len(data), rf.firstLogIndex()))
+	rf.emit(EventSnapshot, index, 0, fmt.Sprintf("%.1f MB, the log now starts at #%d", float64(len(data))/(1<<20), rf.firstLogIndex()))
 	return nil
 }
 
@@ -714,12 +723,17 @@ func (rf *Raft) tick() {
 		return
 	}
 
-	if now.Sub(rf.lastHeartbeat) >= heartbeatInterval {
+	heartbeat := now.Sub(rf.lastHeartbeat) >= heartbeatInterval
+	if heartbeat {
 		rf.lastHeartbeat = now
-		for _, p := range rf.peers {
+	}
+	for _, p := range rf.peers {
+		// Followers normally learn the commit index along with new entries.
+		// Telling them right away would make those entries wait a round trip.
+		if heartbeat || (!p.paused && p.sentCommit < rf.commitIndex) {
 			p.heartbeatDue = true
+			p.cond.Signal()
 		}
-		rf.wakeReplicators()
 	}
 }
 
@@ -727,10 +741,12 @@ func (rf *Raft) tick() {
 // its term, so a node coming back from a partition can't depose a healthy
 // leader (thesis §9.6).
 func (rf *Raft) startPreVote() {
+	if rf.state != PreCandidate {
+		rf.emit(EventPreVote, 0, 0, "")
+	}
 	rf.state = PreCandidate
 	rf.leaderID = 0
 	rf.resetElectionTimer()
-	rf.emit(EventPreVote, 0, 0, "election timeout, asking for support")
 	rf.campaign(true)
 }
 
@@ -816,6 +832,7 @@ func (rf *Raft) stepDown(term, leader uint64, why string) {
 		rf.resetElectionTimer()
 	}
 	rf.state = Follower
+	rf.leading.Store(false)
 	if leader != 0 && leader != rf.leaderID {
 		rf.leaderID = leader
 		rf.emit(EventFollowing, 0, leader, "")
@@ -824,6 +841,7 @@ func (rf *Raft) stepDown(term, leader uint64, why string) {
 
 func (rf *Raft) becomeLeader() {
 	rf.state = Leader
+	rf.leading.Store(true)
 	rf.leaderID = rf.id
 	now := time.Now()
 	for _, p := range rf.peers {
@@ -985,7 +1003,7 @@ func (rf *Raft) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapsho
 	}
 	rf.applyCond.Signal()
 	rf.resetElectionTimer()
-	rf.emit(EventSnapshotInstalled, meta.Index, args.LeaderID, fmt.Sprintf("%d bytes", len(args.Data)))
+	rf.emit(EventSnapshotInstalled, meta.Index, args.LeaderID, fmt.Sprintf("%.1f MB", float64(len(args.Data))/(1<<20)))
 	return reply
 }
 
@@ -1001,8 +1019,7 @@ func (rf *Raft) needsSend(p *peerState) bool {
 	if rf.state != Leader {
 		return false
 	}
-	return p.heartbeatDue || (!p.paused &&
-		(p.next <= rf.lastLogIndex() || p.ackedRead < rf.readSeq || p.sentCommit < rf.commitIndex))
+	return p.heartbeatDue || (!p.paused && (p.next <= rf.lastLogIndex() || p.ackedRead < rf.readSeq))
 }
 
 func (rf *Raft) replicator(peer uint64) {
@@ -1163,7 +1180,6 @@ func (rf *Raft) maybeAdvanceCommit() {
 	rf.emit(EventCommit, index, 0, "")
 	rf.applyCond.Signal()
 	rf.completeReads()
-	rf.wakeReplicators()
 }
 
 // --- Apply loop ---
@@ -1171,6 +1187,7 @@ func (rf *Raft) maybeAdvanceCommit() {
 func (rf *Raft) deliver(msg ApplyMsg) bool {
 	select {
 	case rf.applyCh <- msg:
+		rf.delivered.Store(max(msg.CommandIndex, msg.SnapshotIndex))
 		return true
 	case <-rf.done:
 		return false

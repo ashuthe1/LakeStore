@@ -445,6 +445,7 @@ func TestSnapshotInstallOnLaggingFollower(t *testing.T) {
 	rfLeader := c.nodes[leader]
 	c.mu.Unlock()
 	commit := rfLeader.CommitIndex()
+	waitDelivered(t, rfLeader, commit)
 	if err := rfLeader.Snapshot(commit, []byte(fmt.Sprintf("state@%d", commit))); err != nil {
 		t.Fatalf("leader snapshot: %v", err)
 	}
