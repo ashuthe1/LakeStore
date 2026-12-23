@@ -4,15 +4,16 @@
 #   make build         build lakestored + lakectl into ./bin
 #   make test          run the full test matrix (C++ engine, raft, cgo, cluster)
 #   make bench         run storage engine microbenchmarks
-#   make cluster-up    start a local 3-node cluster (data under ./data)
-#   make cluster-down  stop it
+#   make demo          start a local 3-node cluster with the inspector UI
+#   make cluster-up    start one without it, at full speed (data under ./data)
+#   make cluster-down  stop either
 #   make clean         remove build artifacts, binaries, and local cluster data
 
 NPROC := $(shell sysctl -n hw.ncpu 2>/dev/null || nproc)
 ENGINE_BUILD := storage-engine/build
 
 .PHONY: all engine engine-test engine-bench build test go-test bench \
-        cluster-up cluster-down clean proto
+        demo cluster-up cluster-down clean proto
 
 all: engine build
 
@@ -53,6 +54,9 @@ proto:
 	  --proto_path=api api/lakestore.proto
 
 # --- Local cluster ---
+
+demo: build
+	./scripts/run-cluster.sh --demo
 
 cluster-up: build
 	./scripts/run-cluster.sh

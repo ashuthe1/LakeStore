@@ -23,9 +23,12 @@ type timelineEvent struct {
 	Note  string `json:"note,omitempty"`
 }
 
+const eventApplied = "applied"
+
 // history remembers what happened on a node for the inspector. Notable events
 // go to a timeline. Per-entry progress, which can come in thousands per
-// second, only goes to a ring that write traces are put together from.
+// second, only goes to a ring that traces are put together from. A nil history
+// records nothing.
 type history struct {
 	mu       sync.Mutex
 	lastID   uint64
@@ -39,9 +42,6 @@ func (h *history) add(ev timelineEvent) {
 	defer h.mu.Unlock()
 	h.lastID++
 	ev.ID = h.lastID
-	if ev.TS == 0 {
-		ev.TS = time.Now().UnixMilli()
-	}
 	h.timeline = append(h.timeline, ev)
 	if len(h.timeline) > maxTimelineEvents {
 		h.timeline = append([]timelineEvent(nil), h.timeline[len(h.timeline)-maxTimelineEvents/2:]...)
@@ -49,7 +49,9 @@ func (h *history) add(ev timelineEvent) {
 }
 
 func (h *history) record(typ string, index uint64, note string) {
-	h.add(timelineEvent{Type: typ, Index: index, Note: note})
+	if h != nil {
+		h.add(timelineEvent{TS: time.Now().UnixMilli(), Type: typ, Index: index, Note: note})
+	}
 }
 
 func (h *history) since(id uint64) []timelineEvent {
@@ -59,43 +61,62 @@ func (h *history) since(id uint64) []timelineEvent {
 	return append([]timelineEvent{}, h.timeline[i:]...)
 }
 
-func (h *history) progressSince(t time.Time) []raft.Event {
+func (h *history) addProgress(ev raft.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.progress[h.seen%progressRingSize] = ev
+	h.seen++
+}
+
+func (h *history) progressed(typ string, index uint64) {
+	if h != nil {
+		h.addProgress(raft.Event{Time: time.Now(), Type: typ, Index: index})
+	}
+}
+
+// reached returns the first event of each type and peer that covers index, in
+// the order they happened. Events from before term are about an entry that was
+// replaced since.
+func (h *history) reached(index, term uint64) []raft.Event {
+	type key struct {
+		typ  string
+		peer uint64
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := make(map[key]bool)
 	var out []raft.Event
 	for i := max(0, h.seen-progressRingSize); i < h.seen; i++ {
-		if ev := h.progress[i%progressRingSize]; !ev.Time.Before(t) {
+		ev := h.progress[i%progressRingSize]
+		if ev.Index < index || (ev.Term != 0 && ev.Term < term) {
+			continue
+		}
+		if k := (key{ev.Type, ev.Peer}); !seen[k] {
+			seen[k] = true
 			out = append(out, ev)
 		}
 	}
 	return out
 }
 
-// observe runs with Raft's lock held, so it must neither block nor call Raft.
-func (n *Node) observe(ev raft.Event) {
+// observe is called by Raft with its lock held.
+func (h *history) observe(ev raft.Event) {
 	switch ev.Type {
 	case raft.EventAppended, raft.EventAcked, raft.EventCommit:
-		h := &n.history
-		h.mu.Lock()
-		h.progress[h.seen%progressRingSize] = ev
-		h.seen++
-		h.mu.Unlock()
-		return
-	case raft.EventStepDown:
-		go n.failWaiters(func(_ uint64, wg *waiterGroup) bool { return wg.term <= ev.Term })
+		h.addProgress(ev)
+	default:
+		h.add(timelineEvent{
+			TS: ev.Time.UnixMilli(), Type: ev.Type, Term: ev.Term, Index: ev.Index, Peer: ev.Peer, Note: ev.Note,
+		})
 	}
-	n.history.add(timelineEvent{
-		TS: ev.Time.UnixMilli(), Type: ev.Type, Term: ev.Term, Index: ev.Index, Peer: ev.Peer, Note: ev.Note,
-	})
 }
 
-// opTrace collects timestamps along the path of one write. All methods accept
-// a nil receiver, which is what untraced writes carry.
+// opTrace remembers how one write from the inspector went. All methods accept a
+// nil receiver, which is what every other write carries.
 type opTrace struct {
 	mu      sync.Mutex
 	start   time.Time
 	batched time.Time
-	applied time.Time
 	index   uint64
 	term    uint64
 	batch   int
@@ -110,56 +131,25 @@ func (t *opTrace) markPlaced(picked time.Time, index, term uint64, batch int) {
 	t.batched, t.index, t.term, t.batch = picked, index, term, batch
 }
 
-func (t *opTrace) markApplied() {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.applied = time.Now()
-}
-
+// traceStep is a step on one node. At is wall clock time in microseconds, so
+// that steps from several nodes on the same machine can be lined up.
 type traceStep struct {
 	Name string `json:"name"`
-	Node uint64 `json:"node,omitempty"`
-	Us   int64  `json:"us"`
+	Peer uint64 `json:"peer,omitempty"`
+	At   int64  `json:"at"`
 }
 
 type traceReport struct {
-	Index uint64      `json:"index"`
-	Term  uint64      `json:"term"`
-	Batch int         `json:"batch"`
+	Index uint64      `json:"index,omitempty"`
+	Term  uint64      `json:"term,omitempty"`
+	Batch int         `json:"batch,omitempty"`
 	Steps []traceStep `json:"steps"`
 }
 
-// report lines the write's own timestamps up with the replication progress
-// seen meanwhile.
-func (t *opTrace) report(progress []raft.Event) traceReport {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	r := traceReport{Index: t.index, Term: t.term, Batch: t.batch}
-	add := func(name string, node uint64, at time.Time) {
-		if !at.IsZero() {
-			r.Steps = append(r.Steps, traceStep{Name: name, Node: node, Us: at.Sub(t.start).Microseconds()})
-		}
+func (h *history) steps(index, term uint64) []traceStep {
+	steps := []traceStep{}
+	for _, ev := range h.reached(index, term) {
+		steps = append(steps, traceStep{Name: ev.Type, Peer: ev.Peer, At: ev.Time.UnixMicro()})
 	}
-	add("received", 0, t.start)
-	add("batched", 0, t.batched)
-
-	type key struct {
-		typ  string
-		peer uint64
-	}
-	seen := make(map[key]bool)
-	for _, ev := range progress {
-		k := key{ev.Type, ev.Peer}
-		if ev.Index < t.index || seen[k] {
-			continue
-		}
-		seen[k] = true
-		add(ev.Type, ev.Peer, ev.Time)
-	}
-	add("applied", 0, t.applied)
-	sort.SliceStable(r.Steps, func(i, j int) bool { return r.Steps[i].Us < r.Steps[j].Us })
-	return r
+	return steps
 }

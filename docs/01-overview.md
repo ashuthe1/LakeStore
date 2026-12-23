@@ -134,7 +134,7 @@ data/node1/
 
 ```sh
 make build          # C++ engine + Go binaries into ./bin
-make cluster-up     # 3 nodes on 127.0.0.1:7101-7103
+make demo           # 3 nodes on 127.0.0.1:7101-7103, and a UI to watch them
 
 ./bin/lakectl put hello world
 ./bin/lakectl get hello

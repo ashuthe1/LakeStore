@@ -126,6 +126,7 @@ func (n *Node) startDebugServer(addr string) error {
 	})
 	mux.HandleFunc("GET /api/state", n.handleState)
 	mux.HandleFunc("GET /api/explain", n.handleExplain)
+	mux.HandleFunc("GET /api/trace", n.handleTrace)
 	mux.HandleFunc("GET /api/sst", n.handleSSTable)
 	mux.HandleFunc("GET /api/file", n.handleFileDump)
 	mux.HandleFunc("POST /api/op", n.handleDebugOp)
@@ -455,9 +456,9 @@ func (n *Node) handleDebugOp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "node": n.cfg.ID, "found": found, "value": string(val), "path": path,
 			"trace": traceReport{Steps: []traceStep{
-				{Name: "received"},
-				{Name: "leadership_confirmed", Us: confirmed.Sub(start).Microseconds()},
-				{Name: "engine_read", Us: done.Sub(start).Microseconds()},
+				{Name: "received", At: start.UnixMicro()},
+				{Name: "leadership_confirmed", At: confirmed.UnixMicro()},
+				{Name: "engine_read", At: done.UnixMicro()},
 			}},
 		})
 
@@ -479,7 +480,19 @@ func (n *Node) finishTrace(t *opTrace) traceReport {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	return t.report(n.history.progressSince(t.start))
+	steps := []traceStep{{Name: "received", At: t.start.UnixMicro()}, {Name: "batched", At: t.batched.UnixMicro()}}
+	return traceReport{Index: t.index, Term: t.term, Batch: t.batch, Steps: append(steps, n.history.steps(t.index, t.term)...)}
+}
+
+// handleTrace tells when an entry reached each stage on this node.
+func (n *Node) handleTrace(w http.ResponseWriter, r *http.Request) {
+	index, err := strconv.ParseUint(r.URL.Query().Get("index"), 10, 64)
+	term, err2 := strconv.ParseUint(r.URL.Query().Get("term"), 10, 64)
+	if err != nil || err2 != nil {
+		writeError(w, http.StatusBadRequest, "need ?index= and ?term=")
+		return
+	}
+	writeJSON(w, http.StatusOK, traceReport{Index: index, Term: term, Steps: n.history.steps(index, term)})
 }
 
 // handleDebugLoad writes n keys through the normal pipeline. With key_space

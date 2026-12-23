@@ -1,7 +1,6 @@
 #pragma once
 
 #include "../sstable/block.h"
-#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -79,8 +78,6 @@ public:
     
     size_t TotalCharge() const;
     size_t Capacity() const { return capacity_; }
-    uint64_t Hits() const { return hits_.load(std::memory_order_relaxed); }
-    uint64_t Misses() const { return misses_.load(std::memory_order_relaxed); }
 
 private:
     static constexpr int kNumShards = 16;
@@ -92,8 +89,6 @@ private:
 
     size_t capacity_;
     std::vector<std::unique_ptr<LRUCacheShard>> shards_;
-    std::atomic<uint64_t> hits_{0};
-    std::atomic<uint64_t> misses_{0};
 };
 
 } // namespace lakestore

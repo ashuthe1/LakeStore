@@ -179,9 +179,9 @@ void DBImpl::DebugJSON(std::string* out, size_t max_entries) {
         out->append(",");
         json::KV(out, "capacity_bytes", block_cache_->Capacity());
         out->append(",");
-        json::KV(out, "hits", block_cache_->Hits());
+        json::KV(out, "hits", read_stats_.cache_hits);
         out->append(",");
-        json::KV(out, "misses", block_cache_->Misses());
+        json::KV(out, "misses", read_stats_.cache_misses);
     } else {
         json::KV(out, "used_bytes", 0);
         out->append(",");

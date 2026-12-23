@@ -58,6 +58,10 @@ Status SSTableReader::GetBlock(const ReadOptions& opts, uint64_t offset, size_t 
                                std::shared_ptr<Block>* block) const {
     if (opts.block_cache) {
         *block = opts.block_cache->Lookup(file_number_, offset);
+        if (opts.stats) {
+            (*block ? opts.stats->cache_hits : opts.stats->cache_misses)
+                .fetch_add(1, std::memory_order_relaxed);
+        }
         if (*block) return Status::OK();
     }
 

@@ -206,15 +206,17 @@ Honest limitation: the snapshot is one blob in memory on both ends.
   runs a concurrent load generator and reports throughput + p50/p95/p99.
 - **`scripts/run-cluster.sh` / `stop-cluster.sh`** — local 3-node cluster
   (ports 7101–7103, data + logs + pidfiles under `./data`); wrapped by
-  `make cluster-up` / `cluster-down`. Both take node IDs to act on single nodes.
-- **Inspector** (`server/debug.go`, `server/history.go`, `server/ui/`) — a debug
-  page on `--debug-listen`, described in the README. Raft reports events to
-  `Node.observe`. The notable ones go to a timeline, and per-entry progress goes
-  to a ring buffer from which the trace of a single write is put together
-  afterwards. Faults are injected in the transport (`faults`), below Raft, so
-  Raft can't tell them from a real partition. Writes take the normal path.
-  Requests from other origins are refused, since any website could otherwise
-  reach a server on localhost.
+  `make cluster-up` / `cluster-down`. Both take node IDs to act on single nodes, and
+  `run-cluster.sh --demo` (`make demo`) adds the inspector.
+- **Inspector** (`server/debug.go`, `server/history.go`, `server/ui/`) — the
+  demo mode described in the README, on `--debug-listen`. Only then does the node
+  have a `history`, observe Raft events, and tell the engine to count
+  (`Options::tracking`). In a normal run those hooks are nil checks. Notable
+  events go to a timeline. Per-entry progress goes to a ring buffer on each node,
+  and the UI puts the path of a single request together from all of them. Faults
+  are injected in the transport (`faults`), below Raft, so Raft can't tell them
+  from a real partition. Requests from other origins are refused, since any
+  website could otherwise reach a server on localhost.
 
 ## 9. Testing this layer (`server/integration_test.go`)
 

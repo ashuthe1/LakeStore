@@ -15,8 +15,33 @@
 </header>
 
 <main>
-  <section aria-label="Nodes">
-    <div id="nodes"></div>
+  <section>
+    <h2>How a request flows</h2>
+    <div class="forms">
+      <form id="op">
+        <label>Key <input name="key" value="hello" autocomplete="off" spellcheck="false"></label>
+        <label>Value <input name="value" value="world" autocomplete="off" spellcheck="false"></label>
+        <div class="buttons">
+          <button class="primary" name="op" value="put">Put</button>
+          <button name="op" value="get">Get</button>
+          <button name="op" value="del">Delete</button>
+        </div>
+      </form>
+      <form id="load">
+        <label>Writes <input name="n" type="number" min="1" max="200000" value="20000"></label>
+        <label>Bytes each <input name="size" type="number" min="1" max="4096" value="200"></label>
+        <label>Keys
+          <select name="keys">
+            <option value="0">all new</option>
+            <option value="1000">1,000, rewritten</option>
+            <option value="20000">20,000, rewritten</option>
+          </select>
+        </label>
+        <div class="buttons"><button name="go">Generate load</button></div>
+      </form>
+    </div>
+    <div class="scroll"><div id="map"></div></div>
+    <div id="story" aria-live="polite"></div>
   </section>
 
   <section>
@@ -30,49 +55,21 @@
         <li><i class="cell missing"></i>missing</li>
       </ul>
     </div>
-    <p class="hint">The newest entries of every node, lined up by index. Numbers are terms. Cut a node's network and write something to watch its log fall behind and get repaired.</p>
+    <p class="hint">The newest entries of every node, lined up by position. The number in a cell is the term of the leader that wrote it. Cut the leader's network during a load and its log splits from the others, until it is repaired.</p>
     <div class="scroll"><div id="log"></div></div>
   </section>
 
-  <div class="split">
-    <section>
-      <h2>Run something</h2>
-      <form id="op">
-        <label>Key <input name="key" value="hello" autocomplete="off" spellcheck="false"></label>
-        <label>Value <input name="value" value="world" autocomplete="off" spellcheck="false"></label>
-        <div class="buttons">
-          <button class="primary" name="op" value="put">Put</button>
-          <button name="op" value="get">Get</button>
-          <button name="op" value="del">Delete</button>
-        </div>
-      </form>
-      <form id="load">
-        <label>Writes <input name="n" type="number" min="1" max="200000" value="20000"></label>
-        <label>Value bytes <input name="size" type="number" min="1" max="4096" value="200"></label>
-        <label>Keys
-          <select name="keys">
-            <option value="0">all new</option>
-            <option value="1000">1,000 rewritten over and over</option>
-            <option value="20000">20,000 rewritten over and over</option>
-          </select>
-        </label>
-        <div class="buttons"><button name="go">Generate load</button></div>
-      </form>
-      <div id="result" aria-live="polite"><p class="hint">Results show up here, with every step the request went through.</p></div>
-    </section>
-
-    <section class="timeline">
-      <div class="head">
-        <h2>What happened</h2>
-        <div class="filter" role="group" aria-label="Filter events">
-          <button data-filter="all" aria-pressed="true">All</button>
-          <button data-filter="raft" aria-pressed="false">Raft</button>
-          <button data-filter="engine" aria-pressed="false">Storage</button>
-        </div>
+  <section>
+    <div class="head">
+      <h2>What happened</h2>
+      <div class="filter" role="group" aria-label="Filter events">
+        <button data-filter="all" aria-pressed="true">All</button>
+        <button data-filter="raft" aria-pressed="false">Raft</button>
+        <button data-filter="engine" aria-pressed="false">Storage</button>
       </div>
-      <ol id="events"></ol>
-    </section>
-  </div>
+    </div>
+    <ol id="events"></ol>
+  </section>
 
   <section>
     <div class="head">

@@ -31,5 +31,9 @@ struct Options {
     size_t block_cache_size = 256 * 1024 * 1024;
     // Maximum number of SSTable readers kept open in the table cache.
     int table_cache_size = 512;
+
+    // Count reads and writes and remember recent flushes and compactions for
+    // the inspector. Off by default to keep shared counters out of hot paths.
+    bool tracking = false;
 };
 }

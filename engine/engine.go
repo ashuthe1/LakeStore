@@ -37,6 +37,7 @@ type Options struct {
 	BlockCacheSize  int // shared block cache, bytes
 	BlockSize       int // SSTable block size, bytes
 	BloomBitsPerKey int
+	Tracking        bool // collect counters and events for DebugJSON
 }
 
 func toErr(cerr *C.char) error {
@@ -71,6 +72,9 @@ func Open(path string, opts *Options) (*DB, error) {
 		}
 		if opts.BloomBitsPerKey > 0 {
 			C.lakestore_options_set_bloom_bits_per_key(copts, C.int(opts.BloomBitsPerKey))
+		}
+		if opts.Tracking {
+			C.lakestore_options_set_tracking(copts, 1)
 		}
 		cerr = C.lakestore_open_with_options(cpath, copts, &ptr)
 	}

@@ -246,7 +246,7 @@ func TestReadsStayLinearizableThroughPartitions(t *testing.T) {
 }
 
 func TestLargeSnapshotInstallsWhileReadsContinue(t *testing.T) {
-	c := startClusterOpts(t, 3, 64)
+	c := startClusterDebug(t, 3, 64, "127.0.0.1:0")
 	leader := c.waitForLeader()
 	follower := leader%3 + 1
 	node := c.nodes[follower]
@@ -330,12 +330,9 @@ func TestSecondCopyOfNodeIsRefused(t *testing.T) {
 }
 
 func TestInspectorTracesAndFaults(t *testing.T) {
-	c := startCluster(t, 3)
+	c := startClusterDebug(t, 3, 8192, "127.0.0.1:0")
 	leader := c.waitForLeader()
 	node := c.nodes[leader]
-	if err := node.startDebugServer("127.0.0.1:0"); err != nil {
-		t.Fatal(err)
-	}
 	base := "http://" + node.DebugAddr()
 	post := func(path, body string, out any) int {
 		t.Helper()
@@ -368,6 +365,19 @@ func TestInspectorTracesAndFaults(t *testing.T) {
 	if acks != 2 || !(at["received"] < at["appended"] && at["appended"] < at["commit"] && at["commit"] < at["applied"]) {
 		t.Fatalf("trace doesn't tell the story of the write: %+v", put.Trace.Steps)
 	}
+	follower := c.nodes[leader%3+1]
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var names []string
+		for _, s := range follower.history.steps(put.Trace.Index, put.Trace.Term) {
+			names = append(names, s.Name)
+		}
+		if strings.Join(names, " ") == "appended commit applied" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("follower's part of the trace: %v", names)
+		}
+	}
 
 	var get struct {
 		Found bool
@@ -386,4 +396,20 @@ func TestInspectorTracesAndFaults(t *testing.T) {
 		}
 	}
 	post("/api/fault", `{}`, nil)
+}
+
+func TestNothingIsTrackedWithoutInspector(t *testing.T) {
+	c := startCluster(t, 3)
+	node := c.nodes[c.waitForLeader()]
+	if err := node.propose(Command{Op: OpPut, Key: []byte("k"), Value: []byte("v")}); err != nil {
+		t.Fatal(err)
+	}
+	node.fsm.Get([]byte("k"))
+	state, err := node.fsm.debug(func(db *engine.DB) (string, error) { return db.DebugJSON(0) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.history != nil || !strings.Contains(state, `"gets":0`) || !strings.Contains(state, `"writes":0`) {
+		t.Fatal("a node without an inspector is keeping records")
+	}
 }

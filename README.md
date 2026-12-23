@@ -48,7 +48,8 @@ Prerequisites: CMake ≥ 3.20, a C++17 compiler, Go ≥ 1.22.
 
 ```sh
 make build          # builds the C++ engine, then lakestored + lakectl into ./bin
-make cluster-up     # starts a local 3-node cluster on 127.0.0.1:7101-7103
+make demo           # 3 nodes on 127.0.0.1:7101-7103, plus a UI that shows them work
+                    # (or `make cluster-up` for the same without UI and tracking)
 
 ./bin/lakectl put hello world
 ./bin/lakectl get hello
@@ -97,11 +98,11 @@ go test ./server/ -run TestClusterLeaderFailover -v
 ### Manual verification drills
 
 Everything below runs against a local cluster. Most of it can also be done, and
-watched, from the inspector at http://127.0.0.1:8101.
+watched, in demo mode at http://127.0.0.1:8101.
 
 ```sh
-make cluster-up                           # flushes every 4MB
-WRITE_BUFFER=262144 make cluster-up       # or every 256KB, to see more of them
+make demo                                 # flushes every 4MB
+WRITE_BUFFER=262144 make demo             # or every 256KB, to see more of them
 ```
 
 **1. Basic operations — put / get / delete / scan:**
@@ -174,24 +175,28 @@ ls -lh data/node1/engine/                 # .ldb SSTables, one .log WAL, MANIFES
 Old WALs are deleted after each flush; `.ldb` files appear and are merged.
 The inspector (next section) shows all of this live, decoded.
 
-## Inspector: watch the cluster work
+## Demo mode: watch the cluster work
 
-Each node serves a web inspector if started with `--debug-listen`. The local
-cluster has them on http://127.0.0.1:8101, 8102 and 8103; any of them shows the
-whole cluster.
+```sh
+make demo       # then open http://127.0.0.1:8101
+```
 
-- **Nodes.** Role, term, commit and applied index, and writes per second of
-  every node. *Cut network* isolates a node from its peers and *Delay* slows its
-  Raft traffic down, so you can cause elections and lag without killing
+Demo mode is a normal cluster in which every node also tracks what it does and
+serves an inspector (`--debug-listen`). Without that flag, as in
+`make cluster-up`, nothing is recorded and the tracking costs nothing.
+
+- **How a request flows.** One lane per node, saying whether it is up and
+  whether it is the leader, a follower or a candidate, and one column per stage:
+  Raft log, committed, memtable, L0, deeper levels. Put, get or delete a key and
+  follow it through the map in slow motion, with an explanation and the real
+  time of every step. *Generate load* shows the same in bulk, including flushes
+  and compactions.
+- **Trouble.** *Cut network* isolates a node from the others and *Delay* slows
+  its Raft traffic down, so you can cause elections and lag without killing
   anything.
-- **Replicated log.** The logs of all nodes lined up by index, each entry marked
-  as applied, committed or not committed yet. Cut the leader off during a load
-  and you can see its log diverge, and get repaired once it is back.
-- **Run something.** Put, get and delete keys, with a timed trace of every step:
-  batching, the fsync on the leader, each follower's acknowledgement, commit,
-  apply. For reads it shows which memtables and files were consulted and why the
-  others were skipped. The load generator writes up to 200,000 keys, all new or
-  drawn from a small set so that compaction has something to throw away.
+- **Replicated log.** The logs of all nodes lined up by position, each entry
+  marked as applied, committed or not committed yet. Cut the leader off during a
+  load and you can see its log diverge, and get repaired once it is back.
 - **What happened.** One timeline of elections, votes, log repairs, snapshots,
   flushes, compactions and stalls across all nodes.
 - **Inside a node.** The LSM tree with its levels and budgets, the decoded Raft
@@ -203,8 +208,9 @@ through, and read the timeline from the bottom up.
 
 The inspector can write keys and inject faults, so keep it on localhost. It
 refuses requests coming from other websites. For scripting:
-`GET /api/state`, `GET /api/explain?key=`, `GET /api/file?dir=engine|raft&name=`,
-`POST /api/op`, `POST /api/load`, `POST /api/fault`.
+`GET /api/state`, `GET /api/trace?index=&term=`, `GET /api/explain?key=`,
+`GET /api/file?dir=engine|raft&name=`, `POST /api/op`, `POST /api/load`,
+`POST /api/fault`.
 
 ## Benchmarking
 

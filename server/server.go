@@ -44,8 +44,9 @@ type Config struct {
 	Peers      map[uint64]string // node ID -> address, including self
 	DataDir    string
 
-	// DebugAddr serves the inspector if set. Keep it on localhost: it can
-	// write keys and inject network faults.
+	// DebugAddr serves the inspector if set, and turns on the tracking behind
+	// it. Without it a node records nothing about what it does. Keep it on
+	// localhost: it can write keys and inject network faults.
 	DebugAddr string
 	// DebugPeers maps node IDs to their inspectors. By default they are
 	// assumed to be 1000 ports above the peer addresses.
@@ -71,7 +72,7 @@ type Node struct {
 	listener  net.Listener
 	logger    *log.Logger
 	started   time.Time
-	history   history
+	history   *history // nil unless the inspector is on
 
 	debugSrv      *http.Server
 	debugListener net.Listener
@@ -130,6 +131,22 @@ func NewNode(cfg Config) (_ *Node, err error) {
 		failed:       make(chan error, 1),
 	}
 
+	engineOpts := engine.Options{}
+	if cfg.EngineOptions != nil {
+		engineOpts = *cfg.EngineOptions
+	}
+	raftOpts := []raft.Option{
+		raft.WithTrailingLogs(cfg.SnapshotThreshold / 4),
+		raft.WithStepDown(func(term uint64) {
+			go n.failWaiters(func(_ uint64, wg *waiterGroup) bool { return wg.term <= term })
+		}),
+	}
+	if cfg.DebugAddr != "" {
+		n.history = &history{}
+		engineOpts.Tracking = true
+		raftOpts = append(raftOpts, raft.WithObserver(n.history.observe))
+	}
+
 	var cleanup []func()
 	defer func() {
 		if err != nil {
@@ -147,7 +164,7 @@ func NewNode(cfg Config) (_ *Node, err error) {
 	}
 	cleanup = append(cleanup, func() { n.listener.Close() })
 
-	if n.fsm, err = NewFSM(filepath.Join(cfg.DataDir, "engine"), cfg.EngineOptions); err != nil {
+	if n.fsm, err = NewFSM(filepath.Join(cfg.DataDir, "engine"), &engineOpts); err != nil {
 		return nil, fmt.Errorf("open engine: %w", err)
 	}
 	cleanup = append(cleanup, n.fsm.Close)
@@ -168,9 +185,7 @@ func NewNode(cfg Config) (_ *Node, err error) {
 	n.transport = newGRPCTransport(cfg.Peers, &n.faults)
 	cleanup = append(cleanup, n.transport.Close)
 
-	n.rf, err = raft.New(cfg.ID, ids, n.transport, n.storage, n.applyCh,
-		raft.WithTrailingLogs(cfg.SnapshotThreshold/4),
-		raft.WithObserver(n.observe))
+	n.rf, err = raft.New(cfg.ID, ids, n.transport, n.storage, n.applyCh, raftOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -264,6 +279,7 @@ func (n *Node) applyLoop() {
 				n.failWaiters(func(index uint64, _ *waiterGroup) bool { return index <= msg.SnapshotIndex })
 			}
 		} else if err = n.fsm.Apply(msg.CommandIndex, msg.Command); err == nil {
+			n.history.progressed(eventApplied, msg.CommandIndex)
 			n.notifyWaiters(msg.CommandIndex, msg.CommandTerm)
 			n.maybeSnapshot(msg.CommandIndex)
 		}
@@ -291,7 +307,6 @@ func (n *Node) notifyWaiters(index, term uint64) {
 		err = errNotLeader // another leader's entry took the slot
 	}
 	for _, p := range wg.batch {
-		p.trace.markApplied()
 		p.resp <- err
 	}
 }

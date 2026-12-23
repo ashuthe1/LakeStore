@@ -31,8 +31,6 @@ function bytes(n) {
 }
 const micros = us => us < 1000 ? `${us} µs` : `${(us / 1000).toFixed(us < 10000 ? 2 : 1)} ms`;
 const clock = ts => new Date(ts).toLocaleTimeString("en-GB") + "." + String(ts % 1000).padStart(3, "0");
-const color = id => `var(--node-${(id - 1) % 5 + 1})`;
-const dot = id => h("i", { class: "dot", style: { "--c": color(id) } });
 
 // ---- state ----
 
@@ -66,7 +64,7 @@ async function discover() {
     });
   }
   selected = self.node_id;
-  $("#nodes").replaceChildren(...[...nodes.values()].map(buildCard));
+  buildMap();
 }
 
 async function poll(node) {
@@ -113,6 +111,7 @@ function collectEvents(node, st) {
   for (const ev of st.engine.events ?? []) {
     if (ev.ts > seen || (ev.ts === seen && ev.id > node.engineId)) {
       addEvent(node, { ts: ev.ts, type: ev.type, engine: true, detail: ev.detail });
+      if (node.state) (node.work ??= []).push(ev);
       node.engineSeen = ev.ts;
       node.engineId = ev.id;
     }
@@ -132,77 +131,88 @@ function collectRate(node, st) {
 
 // ---- header ----
 
+const list = ids => ids.length > 1 ? `Nodes ${ids.slice(0, -1).join(", ")} and ${ids.at(-1)} are` : `Node ${ids[0]} is`;
+
 function renderHealth() {
   const el = $("#health");
   const lead = leader();
   const down = [...nodes.values()].filter(n => !n.state).map(n => n.id);
   const cut = live().filter(n => n.state.fault.isolated).map(n => n.id);
   const failing = live().find(n => n.state.engine.error);
-  const trouble = [];
-  if (down.length) trouble.push(`node ${down.join(" and ")} unreachable`);
-  if (cut.length) trouble.push(`node ${cut.join(" and ")} cut off`);
-  if (failing) trouble.push(`storage error on node ${failing.id}: ${failing.state.engine.error}`);
+  const connected = nodes.size - down.length - cut.length;
 
-  const reachable = nodes.size - new Set([...down, ...cut]).size;
-  let text, cls;
-  if (!lead || reachable * 2 <= nodes.size) {
-    text = reachable * 2 <= nodes.size ? "No majority: writes and consistent reads are refused" : "Electing a leader";
+  const text = [`${nodes.size - down.length} of ${nodes.size} nodes up.`];
+  let cls = "good";
+  if (connected * 2 <= nodes.size) {
+    text.push("No majority, so there is no leader and requests are refused.");
     cls = "bad";
+  } else if (lead) {
+    text.push(`Node ${lead.id} is the leader.`);
+    if (down.length || cut.length) cls = "warn";
   } else {
-    text = `Node ${lead.id} leads term ${lead.state.raft.term}`;
-    cls = trouble.length ? "warn" : "good";
+    text.push("Electing a leader.");
+    cls = "warn";
+  }
+  if (down.length) text.push(`${list(down)} down.`);
+  if (cut.length) text.push(`${list(cut)} cut off.`);
+  if (failing) {
+    text.push(`Storage error on node ${failing.id}: ${failing.state.engine.error}`);
+    cls = "bad";
   }
   el.className = cls;
-  el.textContent = [text, ...trouble].join(" · ");
+  el.textContent = text.join(" ");
 }
 
-// ---- node cards ----
+// ---- flow map ----
 
-function buildCard(node) {
-  const refs = {
-    role: h("span", { class: "role" }),
-    term: h("dd"), commit: h("dd"), applied: h("dd"),
-    link: h("p", { class: "link" }),
-    rate: h("span", { class: "rate" }),
-    spark: document.createElementNS("http://www.w3.org/2000/svg", "svg"),
+const COLUMNS = [
+  ["log", "Raft log", "every write, in order, on disk"],
+  ["commit", "Committed", "a majority has it"],
+  ["memory", "Memtable", "applied, sorted in memory"],
+  ["l0", "L0 files", "full memtables, written to disk"],
+  ["deep", "L1 and deeper", "merged, old versions dropped"],
+];
+const client = {};
+
+function buildMap() {
+  client.rate = h("span", { class: "rate" });
+  client.spark = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  client.spark.setAttribute("viewBox", `0 0 ${HISTORY - 1} 22`);
+  client.spark.setAttribute("preserveAspectRatio", "none");
+  client.box = h("div", { class: "client stage" }, "Clients ", client.rate, client.spark);
+  $("#map").replaceChildren(client.box,
+    ...COLUMNS.map(([, title, note]) => h("div", { class: "column" }, h("b", {}, title), h("small", {}, note))),
+    ...[...nodes.values()].map(buildLane));
+}
+
+function buildLane(node) {
+  const refs = node.refs = {
+    light: h("i", { class: "light" }), role: h("span", { class: "role" }), status: h("div", { class: "status" }),
     cut: h("button", { onclick: () => setFault(node, { isolated: !node.state?.fault.isolated }) }),
     delay: h("select", { onchange: e => setFault(node, { delay_ms: Number(e.target.value) }) },
       [0, 20, 100, 300].map(ms => h("option", { value: ms }, ms ? `${ms} ms` : "none"))),
   };
-  refs.spark.setAttribute("viewBox", `0 0 ${HISTORY - 1} 40`);
-  refs.spark.setAttribute("preserveAspectRatio", "none");
-  const spark = h("div", { class: "spark" }, refs.spark, refs.rate);
-  spark.addEventListener("pointermove", e => {
-    const box = spark.getBoundingClientRect();
-    const i = Math.round((e.clientX - box.left) / box.width * (HISTORY - 1)) - (HISTORY - node.samples.length);
-    const s = node.samples[i];
-    if (s) spark.dataset.tip = `${clock(s.t).slice(0, 8)}\n${num(Math.round(s.rate))} writes/s`;
-    else delete spark.dataset.tip;
-  });
-
-  node.refs = refs;
-  node.card = h("article", { class: "node" },
-    h("div", { class: "top" }, dot(node.id),
-      h("button", { class: "name", onclick: () => { selected = node.id; refresh(); } }, `Node ${node.id}`), refs.role),
-    h("dl", {},
-      h("div", {}, h("dt", {}, "Term"), refs.term),
-      h("div", {}, h("dt", {}, "Committed"), refs.commit),
-      h("div", {}, h("dt", {}, "Applied"), refs.applied)),
-    refs.link, spark,
-    h("div", { class: "controls" }, refs.cut, h("label", {}, "Delay", refs.delay)));
-  return node.card;
+  node.stages = {
+    node: h("div", { class: "stage node" },
+      h("div", { class: "top" }, refs.light,
+        h("button", { class: "name", title: "Look inside", onclick: () => { selected = node.id; refresh(); } }, `Node ${node.id}`), refs.role),
+      refs.status,
+      h("div", { class: "controls" }, refs.cut, h("label", {}, "Delay", refs.delay))),
+  };
+  for (const [name] of COLUMNS) node.stages[name] = h("div", { class: "stage" });
+  node.lane = h("div", { class: "lane" }, Object.values(node.stages));
+  return node.lane;
 }
 
-function describeLink(node, lead) {
+// The state as the code names it, and what it means right now.
+function describeNode(node) {
   const st = node.state;
-  if (!st) return ["The process isn't answering", "bad"];
-  if (st.fault.isolated) return ["Cut off from the other nodes", "bad"];
-  if (st.raft.state === "Leader") {
-    return node === lead ? ["Replicating to the others", "dim"] : ["Deposed, doesn't know it yet", "warn"];
-  }
-  if (!lead) return ["No leader in sight", "warn"];
-  const [text, cls] = lagOf(node, lead);
-  return [`Follows node ${st.raft.leader_id || "?"}, ${text}`, cls];
+  if (!st) return ["Down", "The process isn't answering", "bad"];
+  const role = { PreCandidate: "Candidate" }[st.raft.state] ?? st.raft.state;
+  if (st.fault.isolated) return [role, "Up, but cut off from the others", "warn"];
+  if (role === "Leader") return [role, "Up, takes all requests", "good"];
+  if (role === "Candidate") return [role, "Up, asking for votes", "warn"];
+  return [role, st.raft.leader_id ? `Up, follows node ${st.raft.leader_id}` : "Up, waiting for a leader", st.raft.leader_id ? "good" : "warn"];
 }
 
 function lagOf(node, lead) {
@@ -210,38 +220,58 @@ function lagOf(node, lead) {
   if (!node.state) return ["down", "bad"];
   if (!p || node === lead) return ["", "dim"];
   if (p.snapshotting) return ["receiving a snapshot", "warn"];
-  if (!p.reachable) return ["leader can't reach it", "bad"];
+  if (!p.reachable) return ["leader can't reach it", "warn"];
   const lag = lead.state.raft.last_log_index - p.match_index;
   if (lag <= 0) return ["in sync", "good"];
   return [`${plural(lag, "entry", "entries")} behind`, lag > 200 ? "warn" : "dim"];
 }
 
-function renderCards() {
+function renderMap() {
   const lead = leader();
-  const peak = Math.max(10, ...[...nodes.values()].flatMap(n => n.samples.map(s => s.rate)));
   for (const node of nodes.values()) {
-    const { refs, state: st } = node;
-    node.card.className = `node${node.id === selected ? " selected" : ""}${st ? "" : " off"}`;
-    refs.role.className = `role ${st ? st.raft.state : "down"}`;
-    refs.role.textContent = !st ? "Unreachable" : st.raft.state === "PreCandidate" ? "Pre-candidate" : st.raft.state;
-    refs.term.textContent = st ? num(st.raft.term) : "–";
-    refs.commit.textContent = st ? num(st.raft.commit_index) : "–";
-    refs.applied.textContent = st ? num(st.fsm_applied) : "–";
-    const [text, cls] = describeLink(node, lead);
-    refs.link.textContent = text;
-    refs.link.className = `link ${cls}`;
+    const { refs, state: st, stages } = node;
+    const [role, status, cls] = describeNode(node);
+    node.lane.className = `lane${node === lead ? " leader" : ""}${node.id === selected ? " selected" : ""}${st ? "" : " off"}`;
+    refs.light.className = `light ${cls}`;
+    refs.role.className = `role ${role}`;
+    refs.role.textContent = role;
+    refs.status.className = `status ${cls === "good" ? "dim" : cls}`;
+    refs.status.textContent = status;
     refs.cut.textContent = st?.fault.isolated ? "Reconnect" : "Cut network";
     refs.cut.disabled = refs.delay.disabled = !st;
     if (st && document.activeElement !== refs.delay) refs.delay.value = st.fault.delay_ms;
+    if (!st) {
+      for (const [name] of COLUMNS) stages[name].replaceChildren(h("b", {}, "–"));
+      continue;
+    }
 
-    const last = node.samples.at(-1)?.rate ?? 0;
-    refs.rate.textContent = `${num(Math.round(last))} writes/s`;
-    const offset = HISTORY - node.samples.length;
-    const points = node.samples.map((s, i) => `${offset + i},${(38 - 36 * s.rate / peak).toFixed(1)}`);
-    refs.spark.innerHTML = points.length < 2 ? "" :
-      `<path d="M${points[0].split(",")[0]},38 L${points.join(" L")} L${HISTORY - 1},38 Z" style="fill:${color(node.id)};opacity:.12"/>` +
-      `<path d="M${points.join(" L")}" style="fill:none;stroke:${color(node.id)};stroke-width:2;stroke-linejoin:round" vector-effect="non-scaling-stroke"/>`;
+    const { raft, engine } = st;
+    const pending = raft.last_log_index - raft.commit_index;
+    const [lag, lagCls] = lagOf(node, lead);
+    fill(stages.log, `#${num(raft.last_log_index)}`,
+      node === lead ? (pending ? `${num(pending)} not committed yet` : "all committed") : h("span", { class: lagCls === "warn" ? "warn" : null }, lag));
+    fill(stages.commit, `#${num(raft.commit_index)}`, `term ${raft.term}`);
+    const mem = engine.memtable, l0 = engine.levels[0], deep = engine.levels.slice(1).filter(l => l.files.length);
+    fill(stages.memory, `#${num(st.fsm_applied)}`, meter(mem.memory_bytes, engine.write_buffer_size),
+      `${bytes(mem.memory_bytes)} of ${bytes(engine.write_buffer_size)}`);
+    fill(stages.l0, plural(l0.files.length, "file"), meter(l0.files.length, l0.compaction_trigger_files), `merged at ${l0.compaction_trigger_files}`);
+    fill(stages.deep, plural(deep.reduce((n, l) => n + l.files.length, 0), "file"),
+      deep.length ? `${bytes(deep.reduce((n, l) => n + l.total_bytes, 0))}, down to L${deep.at(-1).level}` : "empty");
   }
+  renderRate(lead);
+}
+
+function fill(stage, value, ...notes) {
+  stage.replaceChildren(h("b", {}, value), ...notes.map(n => n instanceof Element && n.className === "meter" ? n : h("small", {}, n)));
+}
+
+function renderRate(lead) {
+  const samples = (lead ?? live()[0])?.samples ?? [];
+  const peak = Math.max(10, ...samples.map(s => s.rate));
+  client.rate.textContent = `${num(Math.round(samples.at(-1)?.rate ?? 0))} writes/s`;
+  const offset = HISTORY - samples.length;
+  const points = samples.map((s, i) => `${offset + i},${(21 - 19 * s.rate / peak).toFixed(1)}`);
+  client.spark.innerHTML = points.length < 2 ? "" : `<path d="M${points.join(" L")}" vector-effect="non-scaling-stroke"/>`;
 }
 
 async function setFault(node, change) {
@@ -249,9 +279,205 @@ async function setFault(node, change) {
   try {
     await getJSON(`${node.url}/api/fault`, { method: "POST", body: JSON.stringify({ isolated, delay_ms, ...change }) });
   } catch (e) {
-    showResult(h("p", { class: "bad" }, `Couldn't change node ${node.id}: ${e.message}`));
+    say(h("p", { class: "bad" }, `Couldn't change node ${node.id}: ${e.message}`));
   }
   refresh();
+}
+
+// ---- moving things on the map ----
+
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const stageOf = place => place === "client" ? client.box : nodes.get(place[0])?.stages[place[1]];
+
+function center(el) {
+  const map = $("#map").getBoundingClientRect(), box = el.getBoundingClientRect();
+  return [box.left - map.left + box.width / 2, box.top - map.top + Math.min(box.height / 2, 38)];
+}
+
+function send(from, to, { quiet = false, ms = 650 } = {}) {
+  const a = stageOf(from), b = stageOf(to);
+  if (!a || !b || calm.matches || document.hidden) return Promise.resolve();
+  const [ax, ay] = center(a), [bx, by] = center(b);
+  const packet = h("i", { class: `packet${quiet ? " quiet" : ""}` });
+  $("#map").append(packet);
+  return packet.animate(
+    [{ transform: `translate(${ax}px, ${ay}px)` }, { transform: `translate(${bx}px, ${by}px)` }],
+    { duration: ms, easing: "ease-in-out" }).finished.catch(() => {}).then(() => packet.remove());
+}
+
+// Background traffic, shown while no request is being replayed.
+function animateTraffic() {
+  const lead = leader();
+  for (const node of nodes.values()) {
+    const commit = node.state?.raft.commit_index ?? 0;
+    const moved = node.lastCommit && commit > node.lastCommit;
+    node.lastCommit = commit;
+    const work = node.work ?? [];
+    node.work = [];
+    if (story.playing) continue;
+    if (moved && node === lead) {
+      send("client", [node.id, "node"], { quiet: true });
+      send([node.id, "log"], [node.id, "commit"], { quiet: true });
+      send([node.id, "commit"], [node.id, "memory"], { quiet: true });
+    } else if (moved && lead) {
+      send([lead.id, "log"], [node.id, "log"], { quiet: true });
+    }
+    if (work.some(ev => ev.type === "flush")) send([node.id, "memory"], [node.id, "l0"], { ms: 900 });
+    if (work.some(ev => ev.type === "compaction" && ev.detail.from_level === 0)) send([node.id, "l0"], [node.id, "deep"], { ms: 900 });
+  }
+}
+
+// ---- telling the story of a request ----
+
+const STEP_MS = 1500;
+const story = { steps: [], at: -1, playing: false, run: 0 };
+
+function say(...content) {
+  story.run++;
+  story.playing = false;
+  story.steps = [];
+  light();
+  $("#story").replaceChildren(...flatten(content));
+}
+
+function tell(title, steps) {
+  say(
+    h("div", { class: "head" }, h("p", { class: "answer" }, title),
+      h("div", { class: "buttons" },
+        h("button", { onclick: () => step(story.at - 1) }, "Back"),
+        h("button", { onclick: () => step(story.at + 1) }, "Next"),
+        h("button", { onclick: () => play() }, "Replay"))),
+    h("p", { class: "hint" }, "In slow motion. The times are the real ones, counted from when the request arrived."),
+    h("ol", {}, steps.map((s, i) => h("li", {}, h("button", { onclick: () => step(i) },
+      h("span", {}, s.text), h("span", { class: "at" }, s.us == null ? "" : micros(s.us)))))));
+  story.steps = steps;
+  play();
+}
+
+async function play() {
+  const run = ++story.run;
+  story.playing = true;
+  for (let i = 0; i < story.steps.length; i++) {
+    const wait = new Promise(r => setTimeout(r, STEP_MS));
+    await show(i);
+    await wait;
+    if (run !== story.run) return;
+  }
+  story.playing = false;
+}
+
+function step(i) {
+  if (i < 0 || i >= story.steps.length) return;
+  story.run++;
+  story.playing = false;
+  show(i);
+}
+
+async function show(i) {
+  story.at = i;
+  $("#story").querySelectorAll("li").forEach((li, n) => { li.className = n === i ? "now" : n < i ? "done" : ""; });
+  light(i - 1);
+  const run = story.run;
+  for (const hop of story.steps[i].hops ?? []) {
+    await Promise.all(hop.map(([from, to]) => send(from, to)));
+    if (run !== story.run) return;
+    light(i, hop.map(([, to]) => to));
+  }
+}
+
+// Marks every place the request has been to by step `upTo`, and where it is now.
+function light(upTo = -1, now = []) {
+  document.querySelectorAll("#map .lit, #map .now").forEach(el => el.classList.remove("lit", "now"));
+  for (const s of story.steps.slice(0, upTo + 1)) {
+    for (const [, to] of (s.hops ?? []).flat()) stageOf(to)?.classList.add("lit");
+  }
+  for (const place of now) stageOf(place)?.classList.add("now");
+}
+
+// Followers finish a little later than the leader answers.
+async function followerSteps(node, trace) {
+  let steps = [];
+  for (let i = 0; i < 6; i++) {
+    try {
+      steps = (await getJSON(`${node.url}/api/trace?index=${trace.index}&term=${trace.term}`)).steps;
+    } catch { return []; }
+    if (steps.some(s => s.name === "applied")) break;
+    await new Promise(r => setTimeout(r, 40));
+  }
+  return steps;
+}
+
+async function writeStory(r, request) {
+  const { trace, node: L } = r;
+  const others = [...nodes.values()].filter(n => n.id !== L);
+  const copies = await Promise.all(others.map(async n => [n, await followerSteps(n, trace)]));
+  const start = trace.steps[0].at;
+  const when = (steps, name, peer) => {
+    const s = steps.find(x => x.name === name && (peer == null || x.peer === peer));
+    return s && s.at - start;
+  };
+  const own = name => when(trace.steps, name);
+  const committed = own("commit"), applied = own("applied");
+
+  const later = [], steps = [
+    { us: own("batched"), hops: [[["client", [L, "node"]]]], text: `${request} goes to node ${L}, because it is the leader.` },
+    { us: own("appended"), hops: [[[[L, "node"], [L, "log"]]]],
+      text: `The leader writes it to its Raft log as entry #${num(trace.index)}${trace.batch > 1 ? `, together with ${plural(trace.batch - 1, "other write")} that came in at the same time` : ""}, and syncs the disk.` },
+  ];
+  let confirmed = 1;
+  for (const [n, copy] of copies) {
+    const acked = when(trace.steps, "acked", n.id) ?? when(copy, "appended");
+    if (acked == null) {
+      later.push({ text: `Node ${n.id} is ${n.state ? "cut off" : "down"} and doesn't get it. The leader will send it once the node is back.` });
+      continue;
+    }
+    if (acked <= committed) confirmed++;
+    steps.push({ us: acked, hops: [[[[L, "log"], [n.id, "log"]]]], text: `Node ${n.id}, a follower, copies it to its own log, syncs the disk and confirms.` });
+    const done = when(copy, "applied");
+    if (done != null) {
+      later.push({ us: done, hops: [[[[n.id, "log"], [n.id, "commit"]]], [[[n.id, "commit"], [n.id, "memory"]]]],
+        text: `Node ${n.id} hears from the leader that the entry is committed, and applies it too.` });
+    }
+  }
+  steps.push(
+    { us: committed, hops: [[[[L, "log"], [L, "commit"]]]], text: `${confirmed} of ${nodes.size} nodes have it on disk. That is a majority, so it is committed and can't be lost.` },
+    { us: applied, hops: [[[[L, "commit"], [L, "memory"]]]], text: "The leader applies it to its storage engine, where it lands in the memtable." },
+    { us: applied, hops: [[[[L, "memory"], "client"]]], text: "The client gets its answer." });
+  steps.sort((a, b) => a.us - b.us);
+  return [micros(applied), [...steps, ...later.sort((a, b) => (a.us ?? Infinity) - (b.us ?? Infinity))]];
+}
+
+function readStory(r, request) {
+  const { trace, node: L, path } = r;
+  const us = name => trace.steps.find(s => s.name === name).at - trace.steps[0].at;
+  const others = live().filter(n => n.id !== L && !n.state.fault.isolated);
+  const steps = [
+    { us: 0, hops: [[["client", [L, "node"]]]], text: `${request} goes to node ${L}, because it is the leader.` },
+    { us: us("leadership_confirmed"), hops: [others.map(n => [[L, "node"], [n.id, "node"]]), others.map(n => [[n.id, "node"], [L, "node"]])],
+      text: "It checks with the others that it still is the leader. Otherwise it could answer with old data." },
+  ];
+
+  let last = "node";
+  const places = [["memory", s => s.where === "memtable" || s.where === "immutable"], ["l0", s => s.where === "L0"], ["deep", s => /^L[1-9]/.test(s.where)]];
+  for (const [stage, belongs] of places) {
+    const looked = path.steps.filter(belongs);
+    if (!looked.length) continue;
+    const count = (...results) => looked.filter(s => results.includes(s.result)).length;
+    const hit = looked.find(s => s.result === "hit"), gone = looked.find(s => s.result === "tombstone");
+    const where = s => s.file ? `file ${s.file}${stage === "deep" ? ` of ${s.where}` : ""}` : "the memtable";
+    const skipped = [];
+    if (count("out_of_range", "no_file_covers_key")) skipped.push(`${plural(count("out_of_range", "no_file_covers_key"), stage === "deep" ? "level or file" : "file", stage === "deep" ? "levels or files" : "files")} can't have it, judging by the key range`);
+    if (count("bloom_skip")) skipped.push(`the bloom filter rules out ${plural(count("bloom_skip"), "file")}`);
+    if (count("bloom_false_positive")) skipped.push(`${plural(count("bloom_false_positive"), "file")} was searched in vain`);
+    const outcome = hit ? `The newest version is in ${where(hit)}.` : gone ? `There is a delete marker in ${where(gone)}, so the key is gone.` : "Not here.";
+    const intro = { memory: "It looks in the memtable first.", l0: "Then in the L0 files, newest first.", deep: "Then in L1 and below." }[stage];
+    const reason = skipped.join(", ");
+    steps.push({ hops: [[[[L, last], [L, stage]]]],
+      text: `${intro} ${reason ? `${reason[0].toUpperCase()}${reason.slice(1)}. ` : ""}${outcome}` });
+    last = stage;
+  }
+  steps.push({ us: us("engine_read"), hops: [[[[L, last], "client"]]], text: r.found ? "The client gets the value." : "The client hears that the key doesn't exist." });
+  return [micros(us("engine_read")), steps];
 }
 
 // ---- replicated log ----
@@ -279,16 +505,16 @@ function renderLog() {
   const last = Math.min(longest, commit + LOG_COLUMNS / 2);
   const first = Math.max(1, last - LOG_COLUMNS + 1);
   const grid = $("#log");
-  grid.style.gridTemplateColumns = `84px repeat(${LOG_COLUMNS}, minmax(22px, 1fr)) 200px`;
+  grid.style.gridTemplateColumns = `120px repeat(${LOG_COLUMNS}, minmax(22px, 1fr)) 200px`;
 
   const cells = [h("span")];
   for (let i = first; i < first + LOG_COLUMNS; i++) {
-    cells.push(h("span", { class: "idx" }, (i === first || i % 5 === 0) && i <= last ? num(i) : ""));
+    cells.push(h("span", { class: "idx" }, ((i === first && i % 5 !== 4) || i % 5 === 0) && i <= last ? num(i) : ""));
   }
   cells.push(h("span"));
 
   for (const node of nodes.values()) {
-    cells.push(h("span", { class: "who" }, dot(node.id), `Node ${node.id}`));
+    cells.push(h("span", { class: "who" }, `Node ${node.id} `, h("small", {}, describeNode(node)[0].toLowerCase())));
     const raft = node.state?.raft;
     const byIndex = new Map((node.state?.raft_log_decoded ?? []).map(e => [e.index, e]));
     for (let i = first; i < first + LOG_COLUMNS; i++) {
@@ -312,11 +538,9 @@ function renderLog() {
 
 // ---- operations ----
 
-function showResult(...content) { $("#result").replaceChildren(...flatten(content)); }
-
 async function onLeader(path, body, timeout = 8000) {
   let url = (leader() ?? live()[0])?.url;
-  if (!url) throw new Error("no node is reachable");
+  if (!url) throw new Error("no node is up");
   for (let attempt = 0; ; attempt++) {
     try {
       return await getJSON(url + path, { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(timeout) });
@@ -328,38 +552,6 @@ async function onLeader(path, body, timeout = 8000) {
   }
 }
 
-function traceView(trace, via) {
-  const total = Math.max(1, ...trace.steps.map(s => s.us));
-  const text = s => ({
-    received: `Node ${via} received the request`,
-    batched: `Packed into one log entry with ${trace.batch === 1 ? "no other writes" : plural(trace.batch - 1, "other write")}`,
-    appended: `Synced to node ${via}'s log as #${num(trace.index)}`,
-    acked: `Node ${s.node} has it on disk`,
-    commit: "A majority has it: committed",
-    applied: `Applied to node ${via}'s storage engine, client answered`,
-    leadership_confirmed: "A majority confirmed the leader is still the leader",
-    engine_read: "Read from the storage engine",
-  })[s.name] ?? s.name;
-  return h("div", { class: "trace" }, trace.steps.map(s => [
-    h("span", {}, text(s)),
-    h("span", { class: "track" }, h("i", { style: { left: `${100 * s.us / total}%`, "--c": color(s.node || via) } })),
-    h("span", { class: "us" }, micros(s.us)),
-  ]));
-}
-
-function pathView(path) {
-  const answers = {
-    miss: "no", hit: "found it", tombstone: "found a delete marker", out_of_range: "key outside its range",
-    bloom_skip: "bloom filter says no", bloom_false_positive: "bloom filter said maybe, but no",
-    no_file_covers_key: "no file covers the key", error: "read error",
-  };
-  const place = s => ({ memtable: "Memtable", immutable: "Frozen memtable" })[s.where] ?? (s.file ? `${s.where} file ${s.file}` : s.where);
-  const steps = path.steps.length > 12
-    ? [...path.steps.slice(0, 5), { skipped: path.steps.length - 10 }, ...path.steps.slice(-5)] : path.steps;
-  return h("ol", { class: "path" }, steps.map(s =>
-    h("li", {}, s.skipped ? `${s.skipped} more` : `${place(s)}: ${answers[s.result]}`)));
-}
-
 $("#op").addEventListener("submit", async e => {
   e.preventDefault();
   const op = e.submitter?.value ?? "put";
@@ -367,18 +559,14 @@ $("#op").addEventListener("submit", async e => {
   try {
     const r = await onLeader("/api/op", { op, key, value });
     if (op === "get") {
-      showResult(
-        h("p", { class: "answer" }, r.found ? `${key} = ${r.value}` : `${key} doesn't exist`),
-        traceView(r.trace, r.node),
-        h("h3", {}, "Where the storage engine looked"), pathView(r.path));
+      const [took, steps] = readStory(r, `Get ${key}`);
+      tell(r.found ? `${key} = ${r.value}, read in ${took}` : `${key} doesn't exist, checked in ${took}`, steps);
     } else {
-      const total = r.trace.steps.find(s => s.name === "applied")?.us ?? 0;
-      showResult(
-        h("p", { class: "answer" }, `${op === "put" ? `Stored ${key}` : `Deleted ${key}`} in ${micros(total)}`),
-        traceView(r.trace, r.node));
+      const [took, steps] = await writeStory(r, op === "put" ? `Put ${key} = ${value}` : `Delete ${key}`);
+      tell(`${op === "put" ? "Stored" : "Deleted"} ${key} in ${took}`, steps);
     }
   } catch (err) {
-    showResult(h("p", { class: "bad" }, `The cluster refused: ${err.message}`));
+    say(h("p", { class: "bad" }, `Refused: ${err.message}`));
   }
   refresh();
 });
@@ -387,15 +575,15 @@ $("#load").addEventListener("submit", async e => {
   e.preventDefault();
   const f = e.target.elements;
   f.go.disabled = true;
-  showResult(h("p", {}, `Writing ${num(f.n.value)} keys. Watch the nodes and the storage levels below.`));
+  say(h("p", { class: "answer" }, `Writing ${num(f.n.value)} keys`),
+    h("p", { class: "hint" }, "Small dots are entries on their way through the cluster. Large ones are a memtable being flushed to L0, or L0 being merged into L1."));
   try {
     const r = await onLeader("/api/load",
       { n: Number(f.n.value), value_size: Number(f.size.value), key_space: Number(f.keys.value) }, 180000);
-    showResult(
-      h("p", { class: "answer" }, `${num(r.written)} writes in ${(r.duration_ms / 1000).toFixed(1)} s, ${num(r.ops_per_sec)} per second`),
-      r.failed > 0 && h("p", { class: "bad" }, `${num(r.failed)} failed: ${r.error}`));
+    say(h("p", { class: "answer" }, `${num(r.written)} writes in ${(r.duration_ms / 1000).toFixed(1)} s, ${num(r.ops_per_sec)} per second`),
+      r.failed > 0 && h("p", { class: "warn" }, `${num(r.failed)} failed: ${r.error}`));
   } catch (err) {
-    showResult(h("p", { class: "bad" }, `Load stopped: ${err.message}`));
+    say(h("p", { class: "bad" }, `Load stopped: ${err.message}`));
   }
   f.go.disabled = false;
 });
@@ -403,8 +591,8 @@ $("#load").addEventListener("submit", async e => {
 // ---- timeline ----
 
 const sentences = {
-  boot: () => ["", "process started"],
-  unreachable: () => ["", "stopped answering"],
+  boot: () => ["Came up", ""],
+  unreachable: () => ["Went down", ""],
   pre_vote: () => ["Heard from no leader", ", asking the others whether it could win an election"],
   election: e => ["Started an election", ` for term ${e.term}`],
   vote_granted: e => ["", `voted for node ${e.peer} in term ${e.term}`],
@@ -437,7 +625,7 @@ function renderEvents() {
   $("#events").replaceChildren(...(all.length ? all.map(e => {
     const [key, rest] = sentences[e.type]?.(e) ?? [e.type, ` ${e.note ?? ""}`];
     return h("li", {}, h("time", {}, clock(e.ts)),
-      h("span", { class: "who" }, dot(e.node), `Node ${e.node}`),
+      h("span", {}, `Node ${e.node}`),
       h("span", {}, key && h("span", { class: "key" }, key), rest));
   }) : [h("p", { class: "hint" }, "Nothing yet.")]));
 }
@@ -619,7 +807,7 @@ $("#tabs").addEventListener("click", e => {
   refresh();
 });
 
-$(".timeline .filter").addEventListener("click", e => {
+$("[aria-label='Filter events']").addEventListener("click", e => {
   const b = e.target.closest("[data-filter]");
   if (!b) return;
   filter = b.dataset.filter;
@@ -648,7 +836,8 @@ document.addEventListener("pointermove", e => {
 
 function render() {
   renderHealth();
-  renderCards();
+  renderMap();
+  animateTraffic();
   renderLog();
   renderEvents();
   renderDetail();

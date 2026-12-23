@@ -48,6 +48,7 @@ type testCluster struct {
 	peers             map[uint64]string
 	nodes             map[uint64]*Node
 	snapshotThreshold uint64
+	debugAddr         string
 }
 
 func startCluster(t *testing.T, n int) *testCluster {
@@ -55,6 +56,11 @@ func startCluster(t *testing.T, n int) *testCluster {
 }
 
 func startClusterOpts(t *testing.T, n int, snapThreshold uint64) *testCluster {
+	t.Helper()
+	return startClusterDebug(t, n, snapThreshold, "")
+}
+
+func startClusterDebug(t *testing.T, n int, snapThreshold uint64, debugAddr string) *testCluster {
 	t.Helper()
 	t.Parallel()
 	addrs := freePorts(t, n)
@@ -68,6 +74,7 @@ func startClusterOpts(t *testing.T, n int, snapThreshold uint64) *testCluster {
 		peers:             peers,
 		nodes:             make(map[uint64]*Node),
 		snapshotThreshold: snapThreshold,
+		debugAddr:         debugAddr,
 	}
 	for id := range peers {
 		c.startNode(id)
@@ -86,6 +93,7 @@ func (c *testCluster) startNode(id uint64) {
 		ID:                id,
 		ListenAddr:        c.peers[id],
 		Peers:             c.peers,
+		DebugAddr:         c.debugAddr,
 		DataDir:           filepath.Join(c.dir, fmt.Sprintf("node%d", id)),
 		SnapshotThreshold: c.snapshotThreshold,
 		EngineOptions:     &engine.Options{WriteBufferSize: 1 << 20},

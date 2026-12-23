@@ -120,10 +120,10 @@ func main() {
 		for _, addr := range addrs {
 			st, err := c.Status(ctx, addr)
 			if err != nil {
-				fmt.Printf("%-22s UNREACHABLE (%v)\n", addr, shortErr(err))
+				fmt.Printf("%-22s down     (%v)\n", addr, shortErr(err))
 				continue
 			}
-			fmt.Printf("%-22s node=%d %-8s term=%d leader=%d commit=%d applied=%d\n",
+			fmt.Printf("%-22s up       node=%d %-12s term=%d leader=%d commit=%d applied=%d\n",
 				addr, st.NodeId, st.State, st.Term, st.LeaderId, st.CommitIndex, st.LastApplied)
 		}
 

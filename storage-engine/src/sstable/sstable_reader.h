@@ -16,6 +16,8 @@ class LRUCache; // Forward declaration so we don't need to include the full cach
 struct ReadStats {
     std::atomic<uint64_t> bloom_checks{0};
     std::atomic<uint64_t> bloom_skips{0};
+    std::atomic<uint64_t> cache_hits{0};
+    std::atomic<uint64_t> cache_misses{0};
 };
 
 struct ReadOptions {

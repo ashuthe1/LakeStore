@@ -26,6 +26,7 @@ void lakestore_options_set_write_buffer_size(lakestore_options_t* opts, size_t b
 void lakestore_options_set_block_cache_size(lakestore_options_t* opts, size_t bytes);
 void lakestore_options_set_block_size(lakestore_options_t* opts, size_t bytes);
 void lakestore_options_set_bloom_bits_per_key(lakestore_options_t* opts, int bits);
+void lakestore_options_set_tracking(lakestore_options_t* opts, int enabled);
 
 // --- Database lifecycle ---
 // Opens the database. Returns NULL on success, or a malloc'd error string on failure.

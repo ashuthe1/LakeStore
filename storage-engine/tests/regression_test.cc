@@ -60,6 +60,7 @@ protected:
         opts.max_bytes_for_level_base = 64 * 1024;
         opts.target_file_size = 16 * 1024;
         opts.block_cache_size = 0;
+        opts.tracking = true;
         ASSERT_TRUE(DBImpl::Open(opts, path, &db).ok());
     }
 

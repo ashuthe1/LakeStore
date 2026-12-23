@@ -284,9 +284,11 @@ Status DBImpl::Write(const WriteOptions& opts, WriteBatch* batch) {
 
         if (s.ok()) {
             last_sequence_ = next - 1;
-            stat_user_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-            stat_writes_.fetch_add(group_size, std::memory_order_relaxed);
-            stat_write_groups_.fetch_add(1, std::memory_order_relaxed);
+            if (options_.tracking) {
+                stat_user_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                stat_writes_.fetch_add(group_size, std::memory_order_relaxed);
+                stat_write_groups_.fetch_add(1, std::memory_order_relaxed);
+            }
         } else {
             bg_error_ = s;
         }
@@ -332,7 +334,7 @@ DBImpl::ReadView DBImpl::AcquireView() {
 }
 
 Status DBImpl::Get(const ReadOptions& opts, const Slice& key, std::string* value) {
-    stat_gets_.fetch_add(1, std::memory_order_relaxed);
+    if (options_.tracking) stat_gets_.fetch_add(1, std::memory_order_relaxed);
     ReadView view = AcquireView();
     LookupKey lkey(key, view.sequence);
 
@@ -342,7 +344,7 @@ Status DBImpl::Get(const ReadOptions& opts, const Slice& key, std::string* value
 
     ReadOptions r_opts = opts;
     r_opts.block_cache = block_cache_.get();
-    r_opts.stats = &read_stats_;
+    r_opts.stats = options_.tracking ? &read_stats_ : nullptr;
     std::string encoded_lookup = lkey.internal_key().Encode();
 
     TableLookup result = TableLookup::kAbsent;
@@ -374,6 +376,7 @@ Status DBImpl::Get(const ReadOptions& opts, const Slice& key, std::string* value
 // --- Background work ---
 
 void DBImpl::RecordEvent(const char* type, std::string detail) {
+    if (!options_.tracking) return;
     events_.push_back({next_event_id_++, NowMillis(), type, std::move(detail)});
     if (events_.size() > kMaxEvents) events_.pop_front();
 }

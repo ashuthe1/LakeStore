@@ -56,6 +56,10 @@ void lakestore_options_set_bloom_bits_per_key(lakestore_options_t* opts, int bit
     opts->rep.bloom_bits_per_key = bits;
 }
 
+void lakestore_options_set_tracking(lakestore_options_t* opts, int enabled) {
+    opts->rep.tracking = (enabled != 0);
+}
+
 // --- Database lifecycle ---
 
 static char* OpenInternal(const char* path, const Options& opts, lakestore_t** db) {

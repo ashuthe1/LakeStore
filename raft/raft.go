@@ -174,6 +174,12 @@ func WithObserver(fn func(Event)) Option {
 	return func(rf *Raft) { rf.observer = fn }
 }
 
+// WithStepDown calls fn whenever this node stops being the leader of term. The
+// same restrictions as for an observer apply.
+func WithStepDown(fn func(term uint64)) Option {
+	return func(rf *Raft) { rf.onStepDown = fn }
+}
+
 // peerState is what a leader tracks about one follower.
 type peerState struct {
 	next  uint64
@@ -198,14 +204,15 @@ type readRequest struct {
 
 // Raft is a single consensus node.
 type Raft struct {
-	mu        sync.Mutex
-	snapMu    sync.Mutex // serializes snapshot writes; taken before mu
-	id        uint64
-	ids       []uint64 // every node including self
-	transport Transport
-	storage   Storage
-	trailing  uint64
-	observer  func(Event)
+	mu         sync.Mutex
+	snapMu     sync.Mutex // serializes snapshot writes; taken before mu
+	id         uint64
+	ids        []uint64 // every node including self
+	transport  Transport
+	storage    Storage
+	trailing   uint64
+	observer   func(Event)
+	onStepDown func(term uint64)
 
 	// Persistent
 	currentTerm uint64
@@ -827,6 +834,9 @@ func (rf *Raft) stepDown(term, leader uint64, why string) {
 	}
 	if rf.state == Leader {
 		rf.emit(EventStepDown, 0, 0, why)
+		if rf.onStepDown != nil {
+			rf.onStepDown(rf.currentTerm)
+		}
 		rf.leaderID = 0
 		rf.failReads()
 		rf.resetElectionTimer()
@@ -897,7 +907,7 @@ func (rf *Raft) acceptLeader(term, leader uint64) bool {
 	if rf.killed || term < rf.currentTerm {
 		return false
 	}
-	rf.stepDown(term, leader, fmt.Sprintf("node %d is the leader", leader))
+	rf.stepDown(term, leader, "a newer leader took over")
 	rf.leaderContact = time.Now()
 	rf.resetElectionTimer()
 	return true
