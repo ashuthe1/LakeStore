@@ -156,15 +156,16 @@ And the full test matrix: `make test`.
 
 | Layer | Metric | Result |
 |---|---|---|
-| Engine | writes with WAL (async) | ~650K ops/s |
+| Engine | writes with WAL (async) | ~640K ops/s |
 | Engine | reads from SSTables (warm cache) | ~2.2M ops/s |
-| Engine | full scan | ~33M entries/s |
-| Cluster (3 nodes) | replicated writes, 64 clients | ~66K ops/s, p50 0.9ms |
-| Cluster (3 nodes) | linearizable reads, 64 clients | ~96K ops/s, p50 0.6ms |
+| Engine | full scan | ~32M entries/s |
+| Cluster (3 nodes) | replicated writes, 64 clients | ~66K ops/s, p50 0.8ms |
+| Cluster (3 nodes) | linearizable reads, 64 clients | ~92K ops/s, p50 0.6ms |
 
 The cluster write number is the interesting one: a naive implementation
-(one fsync + one replication round *per command*) measured **169 ops/s** on
-comparable hardware. Two changes made nearly all the difference — an append-only
-Raft log (doc 03 §7) and command batching (doc 04 §5). Keep those in mind
-as you read; they're good case studies of where distributed-system
-performance actually comes from.
+(one fsync + one replication round *per command*) measured **169 ops/s**,
+with the full disk sync (`F_FULLFSYNC`). With that same sync, today's code does
+about 2,300 ops/s; plain `fsync`, the default now, accounts for the rest. Two
+changes made the difference in the code — an append-only Raft log (doc 03 §7) and
+command batching (doc 04 §5). Keep those in mind as you read; they're good case
+studies of where distributed-system performance actually comes from.

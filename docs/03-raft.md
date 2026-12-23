@@ -222,7 +222,7 @@ files and the log rewrite, `restore()` reconciles: it drops log entries the
 snapshot already covers, and the whole log if it disagrees with the snapshot.
 
 Durability knob: plain `fsync(2)` by default; `LAKESTORE_FULLFSYNC=1` opts
-into macOS `F_FULLFSYNC` (power-loss-proof, ~10× slower) — the same
+into macOS `F_FULLFSYNC` (power-loss-proof, ~30× slower) — the same
 trade-off SQLite exposes.
 
 ## 8. Scenario walkthroughs

@@ -189,12 +189,13 @@ static void BM_Scan_FullDatabase(benchmark::State& state) {
     delete db;
 }
 
-// Register the benchmarks
-BENCHMARK(BM_Write_AsyncWAL);
-BENCHMARK(BM_Write_SyncWAL);
-BENCHMARK(BM_Write_InMemoryOnly);
-BENCHMARK(BM_Read_MemTable_p99);
-BENCHMARK(BM_Read_SSTables_p99);
-BENCHMARK(BM_Scan_FullDatabase);
+// Register the benchmarks. Real time, not CPU time: otherwise the rate leaves
+// out the time a write spends waiting for fsync.
+BENCHMARK(BM_Write_AsyncWAL)->UseRealTime();
+BENCHMARK(BM_Write_SyncWAL)->UseRealTime();
+BENCHMARK(BM_Write_InMemoryOnly)->UseRealTime();
+BENCHMARK(BM_Read_MemTable_p99)->UseRealTime();
+BENCHMARK(BM_Read_SSTables_p99)->UseRealTime();
+BENCHMARK(BM_Scan_FullDatabase)->UseRealTime();
 
 BENCHMARK_MAIN();

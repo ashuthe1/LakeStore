@@ -254,12 +254,16 @@ Suites and what they measure:
 
 | Benchmark | What it exercises | Result (Apple Silicon) |
 |---|---|---|
-| `BM_Write_AsyncWAL` | WAL append + memtable insert | ~650K ops/s |
-| `BM_Write_SyncWAL` | + fsync per write | ~110K ops/s |
-| `BM_Write_InMemoryOnly` | pure SkipList (WAL off) | ~6.3M ops/s |
-| `BM_Read_MemTable_p99` | memtable point reads | ~5.0M ops/s |
-| `BM_Read_SSTables_p99` | disk path: bloom→index→block+cache | ~2.2M ops/s, warm cache |
-| `BM_Scan_FullDatabase` | merged iterator over memtable+SSTables | ~33M entries/s |
+| `BM_Write_AsyncWAL` | WAL append + memtable insert | ~640K ops/s |
+| `BM_Write_SyncWAL` | + fsync per write | ~49K ops/s |
+| `BM_Write_InMemoryOnly` | pure SkipList (WAL off) | ~6.1M ops/s |
+| `BM_Read_MemTable_p99` | memtable point reads | ~4.9M ops/s, p99 0.33µs |
+| `BM_Read_SSTables_p99` | disk path: bloom→index→block+cache | ~2.2M ops/s, p99 0.67µs, warm cache |
+| `BM_Scan_FullDatabase` | merged iterator over memtable+SSTables | ~32M entries/s |
+
+Median of 5 runs on a MacBook Air (M5, 16GB, on battery) at commit `b3c6e33`: one
+thread, ~10B keys, 13–23B values, elapsed time. The memtable reads are 100K keys
+in memory, the SSTable reads 200K keys.
 
 Useful flags: `./lakestore_bench --benchmark_filter=Read
 --benchmark_min_time=2s --benchmark_repetitions=3`.
@@ -274,12 +278,14 @@ make cluster-up
 ```
 
 Reports throughput and p50/p95/p99/max latency. Reference numbers, 3 nodes
-on one machine:
+and the clients on that same laptop, 100B values, median of 7 runs (3 for the last
+row):
 
 | Operation | Throughput | p50 | p99 |
 |---|---|---|---|
-| Replicated writes (64 clients) | ~66K ops/s | 0.9ms | 2ms |
-| Linearizable reads (64 clients) | ~96K ops/s | 0.6ms | 1.3ms |
+| Replicated writes (64 clients) | ~66K ops/s | 0.8ms | 1.7ms |
+| Linearizable reads (64 clients) | ~92K ops/s | 0.6ms | 1.3ms |
+| Replicated writes, `LAKESTORE_FULLFSYNC=1` (64 clients) | ~2.3K ops/s | 27ms | 43ms |
 
 Write throughput comes from batching at two levels: concurrent client
 proposals coalesce into single Raft entries (one fsync + one replication
@@ -288,7 +294,7 @@ rewritten blob. Watch it happen: run a bench and look at the raft log in
 the inspector — entries carrying dozens of PUTs each.
 
 Knobs that change the numbers: `--concurrency` (bigger batches),
-`LAKESTORE_FULLFSYNC=1` (power-loss-proof fsync, ~10× slower writes),
+`LAKESTORE_FULLFSYNC=1` (power-loss-proof fsync, ~30× slower writes),
 `--engine-write-buffer` / `WRITE_BUFFER` (flush pressure), and
 `--snapshot-threshold` (raft log compaction frequency).
 
