@@ -97,6 +97,8 @@ private:
         ValueType type;
         std::string key;
         std::string value;
+        uint64_t log_ns = 0;    // spent appending this record
+        uint64_t insert_ns = 0; // and inserting it into the memtable
     };
 
     struct ReadView {
@@ -130,7 +132,8 @@ private:
     Status InstallVersion(VersionEdit* edit);
     void RemoveObsoleteFiles();
     void RecordEvent(const char* type, std::string detail);
-    void RecordLogAppend(SequenceNumber seq, uint32_t count, Slice payload);
+    void RecordLogAppend(SequenceNumber seq, uint32_t count, Slice payload, uint64_t log_ns,
+                         uint64_t insert_ns);
 
     std::mutex mutex_;
     std::condition_variable bg_cv_;      // background state changed

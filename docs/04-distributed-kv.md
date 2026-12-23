@@ -208,6 +208,10 @@ Honest limitation: the snapshot is one blob in memory on both ends.
   (ports 7101–7103, data + logs + pidfiles under `./data`); wrapped by
   `make cluster-up` / `cluster-down`. Both take node IDs to act on single nodes, and
   `run-cluster.sh --demo` (`make demo`) adds the inspector.
+- **Data page** (`server/web.go`, `server/ui/data.*`) — a page and an HTTP API to
+  read and write keys, on `--http-listen`. The handlers use the client library
+  rather than calling into the node, so a follower's page works like the leader's
+  and nothing is special about writes made there.
 - **Inspector** (`server/debug.go`, `server/history.go`, `server/ui/`) — the
   demo mode described in the README, on `--debug-listen`. Only then does the node
   have a `history`, observe Raft events, and tell the engine to count
@@ -215,7 +219,9 @@ Honest limitation: the snapshot is one blob in memory on both ends.
   events go to a timeline. Per-entry progress goes to a ring buffer on each node,
   and the UI puts the path of a single request together from all of them, with
   what the engine says about every place the key is stored (`DebugKeyJSON`) or
-  looked for (`DebugGetJSON`). Faults
+  looked for (`DebugGetJSON`). The code it shows comes from `source.go`, which
+  embeds the source files. `server/source.go` names the functions and lines, and
+  a test fails if one of them no longer exists. Faults
   are injected in the transport (`faults`), below Raft, so Raft can't tell them
   from a real partition. Requests from other origins are refused, since any
   website could otherwise reach a server on localhost.

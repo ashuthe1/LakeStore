@@ -272,6 +272,36 @@ void AppendVersion(std::string* out, SequenceNumber seq, ValueType type, const s
     json::KVStr(out, "value", Preview(value));
 }
 
+// How a lookup finds key in the skip list. Long runs are cut short.
+void AppendSkipListPath(std::string* out, const MemTable* mem, const InternalKey& target) {
+    constexpr size_t kMaxPassed = 4;
+    size_t comparisons = 0;
+    auto path = mem->TracePath(target, &comparisons);
+    out->append("\"skiplist\":{");
+    json::KV(out, "comparisons", comparisons);
+    out->append(",\"levels\":[");
+    for (size_t i = 0; i < path.size(); i++) {
+        const auto& p = path[i];
+        if (i > 0) out->append(",");
+        out->append("{");
+        json::KV(out, "level", p.level);
+        out->append(",");
+        json::KV(out, "moves", p.passed.size());
+        out->append(",\"passed\":[");
+        size_t from = p.passed.size() > kMaxPassed ? p.passed.size() - kMaxPassed : 0;
+        for (size_t j = from; j < p.passed.size(); j++) {
+            if (j > from) out->append(",");
+            out->append("\"");
+            json::EscapeTo(out, Slice(p.passed[j]));
+            out->append("\"");
+        }
+        out->append("],");
+        json::KVStr(out, "stopped_at", Slice(p.stopped_at));
+        out->append("}");
+    }
+    out->append("]}");
+}
+
 // The entries around key, leaving out other reserved keys and all but the
 // newest kNeighbors versions of each.
 void AppendMemTableAround(std::string* out, const MemTable* mem, const Slice& key, uint64_t log,
@@ -312,6 +342,8 @@ void AppendMemTableAround(std::string* out, const MemTable* mem, const Slice& ke
     json::KV(out, "bytes", mem->ApproximateMemoryUsage());
     out->append(",");
     json::KV(out, "limit", limit);
+    out->append(",");
+    AppendSkipListPath(out, mem, InternalKey{key.ToString(), kMaxSequenceNumber, kTypeValue});
     out->append(",\"rows\":[");
     for (size_t i = 0; i < rows.size(); i++) {
         if (Slice(rows[i].key).compare(key) > 0) shown_after++;
@@ -361,6 +393,10 @@ void DBImpl::DebugKeyJSON(const Slice& key, std::string* out) {
         json::KV(out, "bytes", r.bytes);
         out->append(",");
         json::KVStr(out, "key", Slice(r.key));
+        out->append(",");
+        json::KV(out, "log_ns", r.log_ns);
+        out->append(",");
+        json::KV(out, "insert_ns", r.insert_ns);
         out->append(",");
         AppendVersion(out, r.seq, r.type, r.value);
         out->append("}");
@@ -472,6 +508,10 @@ void DBImpl::DebugGetJSON(const Slice& key, std::string* out) {
             open_step(where, 0, type == kTypeValue ? "hit" : "tombstone");
             found(tag >> 8, type, it->value().ToString());
         }
+        out->append(",");
+        json::KV(out, "entries", mem->NumEntries());
+        out->append(",");
+        AppendSkipListPath(out, mem, lkey.internal_key());
         out->append("}");
     };
     probe_mem("memtable", view.mem.get());
@@ -521,7 +561,37 @@ void DBImpl::DebugGetJSON(const Slice& key, std::string* out) {
         json::KV(out, "block_entries", probe.block_entries);
         out->append(",");
         json::KVBool(out, "cached", probe.cached);
-        out->append("}");
+        out->append(",");
+        json::KV(out, "bloom_bits", probe.bloom_bits);
+        out->append(",\"bloom\":[");
+        for (size_t i = 0; i < probe.bloom_probes.size(); i++) {
+            if (i > 0) out->append(",");
+            out->append("{");
+            json::KV(out, "bit", probe.bloom_probes[i].first);
+            out->append(",");
+            json::KVBool(out, "set", probe.bloom_probes[i].second);
+            out->append("}");
+        }
+        out->append("],\"index\":[");
+        for (size_t i = 0; i < probe.index.size(); i++) {
+            if (i > 0) out->append(",");
+            out->append("{");
+            json::KV(out, "block", probe.index[i].first);
+            out->append(",");
+            json::KVStr(out, "last_key", Slice(probe.index[i].second));
+            out->append("}");
+        }
+        out->append("],\"entries\":[");
+        for (size_t i = 0; i < probe.entries.size(); i++) {
+            const auto& [k, v] = probe.entries[i];
+            if (i > 0) out->append(",");
+            out->append("{");
+            json::KVStr(out, "key", Slice(k));
+            out->append(",");
+            AppendVersion(out, v.seq, v.type, v.value);
+            out->append("}");
+        }
+        out->append("]}");
     };
     const auto& l0 = view.version->Files(0);
     for (auto it = l0.rbegin(); it != l0.rend() && !done; ++it) probe_file(0, *it);

@@ -65,4 +65,18 @@ bool BloomFilter::MayContain(const Slice& filter, const Slice& key) {
     return true; // Maybe present
 }
 
+std::vector<std::pair<uint32_t, bool>> BloomFilter::Probes(const Slice& filter, const Slice& key) {
+    std::vector<std::pair<uint32_t, bool>> probes;
+    if (filter.size < 2) return probes;
+    uint32_t bits = static_cast<uint32_t>((filter.size - 1) * 8);
+    int k = static_cast<uint8_t>(filter.data[filter.size - 1]);
+    uint32_t h = Hash(key.data, key.size, 0xbc9f1d34);
+    uint32_t delta = (h >> 17) | (h << 15);
+    for (int j = 0; j < k && k <= 30; j++, h += delta) {
+        uint32_t pos = h % bits;
+        probes.push_back({pos, (filter.data[pos / 8] & (1 << (pos % 8))) != 0});
+    }
+    return probes;
+}
+
 } // namespace lakestore

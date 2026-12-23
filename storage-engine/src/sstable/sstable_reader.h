@@ -52,6 +52,12 @@ struct TableProbe {
     size_t block_entries = 0;
     bool cached = false;
     std::vector<KeyVersion> versions; // newest first
+
+    uint64_t bloom_bits = 0;
+    std::vector<std::pair<uint32_t, bool>> bloom_probes; // bit, is it set
+    // Around the place where the key is or would be.
+    std::vector<std::pair<size_t, std::string>> index; // block, its last key
+    std::vector<std::pair<std::string, KeyVersion>> entries;
 };
 
 class SSTableReader {

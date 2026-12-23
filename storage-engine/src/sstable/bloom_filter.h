@@ -2,6 +2,7 @@
 #include "../types.h"
 #include <vector>
 #include <string>
+#include <utility>
 
 namespace lakestore {
 
@@ -17,6 +18,9 @@ public:
     
     // Returns false if key is DEFINITELY not present
     static bool MayContain(const Slice& filter_data, const Slice& key);
+
+    // The bits MayContain looks at for key, and whether each one is set.
+    static std::vector<std::pair<uint32_t, bool>> Probes(const Slice& filter_data, const Slice& key);
 
 private:
     int bits_per_key_;

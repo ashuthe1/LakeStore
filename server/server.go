@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"path/filepath"
 	"sync"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/ashuthe1/LakeStore/api/pb"
+	"github.com/ashuthe1/LakeStore/client"
 	"github.com/ashuthe1/LakeStore/engine"
 	"github.com/ashuthe1/LakeStore/internal/rpc"
 	"github.com/ashuthe1/LakeStore/raft"
@@ -44,7 +44,11 @@ type Config struct {
 	Peers      map[uint64]string // node ID -> address, including self
 	DataDir    string
 
-	// DebugAddr serves the inspector if set, and turns on the tracking behind
+	// HTTPAddr serves a page and an API to read and write keys if set. There is
+	// no authentication, so keep it on localhost.
+	HTTPAddr string
+
+	// DebugAddr serves the same plus the inspector if set, and turns on the tracking behind
 	// it. Without it a node records nothing about what it does. Keep it on
 	// localhost: it can write keys and inject network faults.
 	DebugAddr string
@@ -74,8 +78,9 @@ type Node struct {
 	started   time.Time
 	history   *history // nil unless the inspector is on
 
-	debugSrv      *http.Server
-	debugListener net.Listener
+	web      *client.Client
+	httpWeb  *webServer
+	debugWeb *webServer
 
 	// waitMu is held across raft.Start so that an entry can't be applied
 	// before its waiters are registered.
@@ -195,10 +200,20 @@ func NewNode(cfg Config) (_ *Node, err error) {
 	}
 	n.lastSnapshotAt = n.rf.Debug(0).SnapshotIndex
 
-	if cfg.DebugAddr != "" {
-		if err = n.startDebugServer(cfg.DebugAddr); err != nil {
+	n.web = newWebClient(cfg.Peers)
+	cleanup = append(cleanup, n.web.Close)
+	if cfg.HTTPAddr != "" {
+		if n.httpWeb, err = n.startWeb(cfg.HTTPAddr, false); err != nil {
 			return nil, err
 		}
+		cleanup = append(cleanup, n.httpWeb.stop)
+		n.logger.Printf("data page on http://%s/data", n.HTTPAddr())
+	}
+	if cfg.DebugAddr != "" {
+		if n.debugWeb, err = n.startWeb(cfg.DebugAddr, true); err != nil {
+			return nil, err
+		}
+		n.logger.Printf("inspector on http://%s", n.DebugAddr())
 	}
 
 	n.grpc = grpc.NewServer(
@@ -241,7 +256,9 @@ func (n *Node) restoreFromDisk() error {
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		close(n.stopCh)
-		n.stopDebugServer()
+		n.httpWeb.stop()
+		n.debugWeb.stop()
+		n.web.Close()
 		n.grpc.Stop()
 		n.rf.Kill()
 		<-n.applyDone

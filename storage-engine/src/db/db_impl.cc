@@ -275,13 +275,18 @@ Status DBImpl::Write(const WriteOptions& opts, WriteBatch* batch) {
         std::shared_ptr<MemTable> mem = mem_;
         WAL* wal = wal_.get();
         lock.unlock();
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point started, logged, inserted;
+        if (options_.tracking) started = Clock::now();
         if (!opts.disable_wal) {
             std::string record;
             EncodeBatchRecord(base, static_cast<uint32_t>(next - base), *payload, &record);
             s = wal->AppendRecord(Slice(record));
             if (s.ok() && opts.sync) s = wal->Sync();
         }
+        if (options_.tracking) logged = Clock::now();
         if (s.ok()) DecodeAndInsert(mem.get(), base, Slice(*payload));
+        if (options_.tracking) inserted = Clock::now();
         lock.lock();
 
         if (s.ok()) {
@@ -291,7 +296,9 @@ Status DBImpl::Write(const WriteOptions& opts, WriteBatch* batch) {
                 stat_writes_.fetch_add(group_size, std::memory_order_relaxed);
                 stat_write_groups_.fetch_add(1, std::memory_order_relaxed);
                 if (!opts.disable_wal) {
-                    RecordLogAppend(base, static_cast<uint32_t>(next - base), Slice(*payload));
+                    RecordLogAppend(base, static_cast<uint32_t>(next - base), Slice(*payload),
+                                    static_cast<uint64_t>((logged - started) / std::chrono::nanoseconds(1)),
+                                    static_cast<uint64_t>((inserted - logged) / std::chrono::nanoseconds(1)));
                 }
             }
         } else {
@@ -386,8 +393,9 @@ void DBImpl::RecordEvent(const char* type, std::string detail) {
     if (events_.size() > kMaxEvents) events_.pop_front();
 }
 
-void DBImpl::RecordLogAppend(SequenceNumber seq, uint32_t count, Slice payload) {
-    LogRecord r{seq, count, payload.size + 12, kTypeDeletion, "", ""};
+void DBImpl::RecordLogAppend(SequenceNumber seq, uint32_t count, Slice payload, uint64_t log_ns,
+                             uint64_t insert_ns) {
+    LogRecord r{seq, count, payload.size + 12, kTypeDeletion, "", "", log_ns, insert_ns};
     if (payload.size == 0) return;
     r.type = static_cast<ValueType>(payload.data[0]);
     payload.data++;

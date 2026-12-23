@@ -54,6 +54,7 @@ func main() {
 		dataDir       = flag.String("data-dir", "", "directory for engine + raft state")
 		peersFlag     = flag.String("peers", "", "cluster membership: id=addr,id=addr,...")
 		snapThreshold = flag.Uint64("snapshot-threshold", 8192, "raft entries between log compactions")
+		httpListen    = flag.String("http-listen", "", "serve a page and an HTTP API to read and write keys on this address (e.g. 127.0.0.1:8101); no authentication, so keep it on localhost; empty = off")
 		debugListen   = flag.String("debug-listen", "", "demo mode: serve the inspector UI on this address (e.g. 127.0.0.1:8101) and track what the node does for it; it can write keys and inject faults, so keep it on localhost; empty = off, nothing is tracked")
 		debugPeers    = flag.String("debug-peers", "", "inspector addresses of all nodes: id=addr,id=addr,... (default: each peer's port + 1000)")
 		writeBuffer   = flag.Int("engine-write-buffer", 0, "engine memtable size in bytes before flushing to an SSTable (0 = engine default, 64MB); small values make flush/compaction easy to observe in the inspector")
@@ -91,6 +92,7 @@ func main() {
 		ListenAddr:        *listen,
 		Peers:             peers,
 		DataDir:           *dataDir,
+		HTTPAddr:          *httpListen,
 		DebugAddr:         *debugListen,
 		DebugPeers:        debugPeerMap,
 		SnapshotThreshold: *snapThreshold,

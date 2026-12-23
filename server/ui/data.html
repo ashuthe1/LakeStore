@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LakeStore Data</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+<header>
+  <h1>LakeStore</h1>
+  <nav><a href="/data" aria-current="page">Data</a><a href="/" id="how">How it works</a></nav>
+  <p id="health" role="status"></p>
+</header>
+
+<main class="data">
+  <section class="browser">
+    <form id="filter" role="search">
+      <input name="prefix" type="search" placeholder="Find keys starting with…" aria-label="Find keys starting with" autocomplete="off" spellcheck="false">
+      <button type="button" id="new">New key</button>
+    </form>
+    <ul id="keys"></ul>
+    <p id="listed" class="hint"></p>
+    <button id="more" hidden>Show more</button>
+  </section>
+
+  <div class="work">
+    <section>
+      <form id="editor">
+        <label>Key <input name="key" autocomplete="off" spellcheck="false" required></label>
+        <label>Value <textarea name="value" rows="9" spellcheck="false"></textarea></label>
+        <div class="actions">
+          <button class="primary" name="op" value="put" data-tip="Ctrl or Cmd + Enter">Set</button>
+          <button name="op" value="get" formnovalidate>Get</button>
+          <button name="op" value="del" formnovalidate>Delete</button>
+          <label class="check"><input type="checkbox" name="stale"> Get from any node, may be slightly behind</label>
+        </div>
+      </form>
+      <div id="result" role="status"></div>
+    </section>
+
+    <section>
+      <div class="head">
+        <h2>The same from your terminal or code</h2>
+        <div class="segments" id="lang">
+          <button data-lang="lakectl" aria-pressed="true">lakectl</button>
+          <button data-lang="curl" aria-pressed="false">curl</button>
+          <button data-lang="go" aria-pressed="false">Go</button>
+        </div>
+      </div>
+      <div class="snippet"><pre id="code"></pre><button id="copy">Copy</button></div>
+    </section>
+
+    <section>
+      <h2>This session</h2>
+      <ol id="session"><li class="hint">What you set, get and delete is listed here.</li></ol>
+    </section>
+  </div>
+</main>
+<div id="tip" hidden></div>
+<script type="module" src="data.js"></script>
+</body>
+</html>

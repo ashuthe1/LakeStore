@@ -344,7 +344,7 @@ TEST_F(RegressionTest, DebugGetExplainsTheReadPath) {
     ASSERT_TRUE(db->FlushAll().ok());
     std::string out;
     db->DebugGetJSON("a", &out);
-    EXPECT_NE(out.find("{\"where\":\"memtable\",\"file\":0,\"result\":\"miss\"}"), std::string::npos) << out;
+    EXPECT_NE(out.find("\"where\":\"memtable\",\"file\":0,\"result\":\"miss\""), std::string::npos) << out;
     EXPECT_NE(out.find("\"where\":\"L0\""), std::string::npos) << out;
     EXPECT_NE(out.find("\"outcome\":\"found\""), std::string::npos) << out;
     ASSERT_TRUE(db->Delete(wopts, "a").ok());
@@ -393,4 +393,24 @@ TEST_F(RegressionTest, DebugKeyFollowsVersionsThroughTheTree) {
     ASSERT_TRUE(db->CompactDown().ok());
     ASSERT_TRUE(db->Get(ropts, "city", &val).ok());
     EXPECT_EQ(val, "Rome");
+}
+
+TEST_F(RegressionTest, DebugGetShowsTheRealInternals) {
+    for (int i = 0; i < 100; i++) ASSERT_TRUE(db->Put(wopts, Key(i * 2), Value(i)).ok());
+    std::string s;
+    db->DebugGetJSON(Key(40), &s);
+    EXPECT_NE(s.find("\"skiplist\":{\"comparisons\":"), std::string::npos) << s;
+    EXPECT_NE(s.find("\"stopped_at\":\"" + Key(40) + "\""), std::string::npos) << s;
+
+    ASSERT_TRUE(db->FlushMemTable().ok());
+    db->DebugGetJSON(Key(40), &s);
+    EXPECT_NE(s.find("\"outcome\":\"found\""), std::string::npos) << s;
+    EXPECT_EQ(s.find("\"set\":false"), std::string::npos) << s;
+    EXPECT_NE(s.find("{\"key\":\"" + Key(38) + "\""), std::string::npos) << s;
+    EXPECT_NE(s.find("{\"key\":\"" + Key(42) + "\""), std::string::npos) << s;
+    EXPECT_EQ(s.find("{\"key\":\"" + Key(50) + "\""), std::string::npos) << s;
+
+    db->DebugGetJSON(Key(41), &s);
+    bool skipped = s.find("bloom_skip") != std::string::npos;
+    EXPECT_EQ(skipped, s.find("\"set\":false") != std::string::npos) << s;
 }

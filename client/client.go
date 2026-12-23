@@ -88,6 +88,14 @@ func (c *Client) target() string {
 	return c.randomNode()
 }
 
+// Leader returns the address of the node that answered the last request routed
+// to the leader, or "".
+func (c *Client) Leader() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.leader
+}
+
 func (c *Client) setLeader(addr string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

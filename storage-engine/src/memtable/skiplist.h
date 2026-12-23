@@ -172,6 +172,33 @@ public:
     Iterator* NewIterator() const {
         return new Iterator(this);
     }
+
+    // The way Seek(target) takes, for the inspector: on each level, the keys it
+    // moves over and the one that makes it drop down.
+    struct PathLevel {
+        int level;
+        std::vector<std::string> passed;
+        std::string stopped_at; // empty at the end of the list
+    };
+    std::vector<PathLevel> TracePath(const InternalKey& target, size_t* comparisons) const {
+        std::vector<PathLevel> path;
+        *comparisons = 0;
+        Node* current = head_;
+        for (int level = max_height_.load(std::memory_order_acquire) - 1; level >= 0; level--) {
+            PathLevel step{level, {}, ""};
+            while (Node* next = current->Next(level)) {
+                (*comparisons)++;
+                if (CompareInternalKeys(next->key, target) >= 0) {
+                    step.stopped_at = next->key.user_key;
+                    break;
+                }
+                current = next;
+                step.passed.push_back(current->key.user_key);
+            }
+            path.push_back(std::move(step));
+        }
+        return path;
+    }
 };
 
 } // namespace lakestore

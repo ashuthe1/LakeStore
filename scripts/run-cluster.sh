@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Starts a local 3-node cluster on ports 7101-7103, with everything it writes
-# under ./data. Stop it with stop-cluster.sh.
+# Starts a local 3-node cluster: gRPC on ports 7101-7103, a page to get and set
+# keys on 8101-8103, everything it writes under ./data. Stop it with
+# stop-cluster.sh.
 #
-#   scripts/run-cluster.sh           all three nodes, nothing but the database
-#   scripts/run-cluster.sh --demo    the same with the inspector on 8101-8103
+#   scripts/run-cluster.sh           all three nodes
+#   scripts/run-cluster.sh --demo    the same, showing how it works inside
 #   scripts/run-cluster.sh 2         only node 2, in the mode used last
 #
 # Demo mode tracks what every node does, and flushes memtables at 4MB instead of
@@ -46,7 +47,8 @@ for id in "${ids[@]}"; do
         continue
     fi
     args=(--id "$id" --listen "127.0.0.1:$((7100 + id))" --data-dir "data/node${id}" --peers "$PEERS")
-    [[ $demo == 1 ]] && args+=(--debug-listen "127.0.0.1:$((8100 + id))")
+    if [[ $demo == 1 ]]; then listen=--debug-listen; else listen=--http-listen; fi
+    args+=("$listen" "127.0.0.1:$((8100 + id))")
     buffer="${WRITE_BUFFER:-$((demo * 4194304))}"
     nohup "$BIN" "${args[@]}" --engine-write-buffer "$buffer" \
         --snapshot-threshold "${SNAPSHOT_THRESHOLD:-8192}" \
@@ -59,7 +61,7 @@ answers() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 for id in ${started[@]+"${started[@]}"}; do
     pid="$(cat "data/node${id}.pid")"
-    port=$((demo == 1 ? 8100 + id : 7100 + id))
+    port=$((8100 + id))
     for _ in $(seq 100); do
         if answers "$port" || ! kill -0 "$pid" 2>/dev/null; then break; fi
         sleep 0.1
@@ -73,8 +75,9 @@ for id in ${started[@]+"${started[@]}"}; do
         failed=1
     fi
 done
-if [[ $demo == 1 && $failed == 0 ]]; then
+if [[ $failed == 0 ]]; then
     echo
-    echo "Open http://127.0.0.1:8101 to watch it work."
+    echo "Get and set keys at http://127.0.0.1:8101/data"
+    [[ $demo == 1 ]] && echo "Watch how it works at http://127.0.0.1:8101"
 fi
 exit $failed

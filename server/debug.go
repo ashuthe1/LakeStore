@@ -1,17 +1,13 @@
 package server
 
-// The inspector: an optional HTTP server on each node that shows its internal
-// state and lets the UI drive the cluster. Reading state never disturbs the
+// The inspector shows a node's internal state and lets the UI drive the cluster. Reading state never disturbs the
 // data path. Writes take the same route as a gRPC client's.
 
 import (
 	"bytes"
-	"context"
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -27,9 +23,6 @@ import (
 	"github.com/ashuthe1/LakeStore/engine"
 	"github.com/ashuthe1/LakeStore/raft"
 )
-
-//go:embed ui
-var uiFiles embed.FS
 
 const (
 	debugValuePreview = 128
@@ -113,18 +106,9 @@ func guessDebugPeers(peers map[uint64]string) map[uint64]string {
 	return out
 }
 
-func (n *Node) startDebugServer(addr string) error {
-	ui, err := fs.Sub(uiFiles, "ui")
-	if err != nil {
-		return err
-	}
-	mux := http.NewServeMux()
-	files := http.FileServerFS(ui)
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache")
-		files.ServeHTTP(w, r)
-	})
+func (n *Node) mountInspector(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/state", n.handleState)
+	mux.HandleFunc("GET /api/code", n.handleCode)
 	mux.HandleFunc("GET /api/explain", n.handleExplain)
 	mux.HandleFunc("GET /api/trace", n.handleTrace)
 	mux.HandleFunc("GET /api/sst", n.handleSSTable)
@@ -133,50 +117,24 @@ func (n *Node) startDebugServer(addr string) error {
 	mux.HandleFunc("POST /api/load", n.handleDebugLoad)
 	mux.HandleFunc("POST /api/fault", n.handleFault)
 	mux.HandleFunc("POST /api/storage", n.handleStorage)
-
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("debug listen: %w", err)
-	}
-	n.debugListener = listener
-	n.debugSrv = &http.Server{Handler: n.guard(mux), ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		if err := n.debugSrv.Serve(listener); err != nil && err != http.ErrServerClosed {
-			n.logger.Printf("debug server: %v", err)
-		}
-	}()
-	n.logger.Printf("inspector on http://%s", listener.Addr())
-	return nil
-}
-
-func (n *Node) stopDebugServer() {
-	if n.debugSrv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if n.debugSrv.Shutdown(ctx) != nil {
-			n.debugSrv.Close()
-		}
-	}
 }
 
 // DebugAddr returns the inspector's address, or "" if it is off.
-func (n *Node) DebugAddr() string {
-	if n.debugListener == nil {
-		return ""
-	}
-	return n.debugListener.Addr().String()
-}
+func (n *Node) DebugAddr() string { return n.debugWeb.addr() }
+
+// HTTPAddr returns the address of the data page, or "" if it is off.
+func (n *Node) HTTPAddr() string { return n.httpWeb.addr() }
 
 func isLoopback(host string) bool {
 	ip := net.ParseIP(host)
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
-// guard keeps other websites the user visits from driving the inspector.
+// guard keeps other websites the user visits from using a node's HTTP server.
 // Browsers may call it from the page of any node in the cluster and nowhere
 // else, and a domain name that merely resolves here isn't accepted as a host.
-func (n *Node) guard(next http.Handler) http.Handler {
-	configured, _, _ := net.SplitHostPort(n.cfg.DebugAddr)
+func (n *Node) guard(next http.Handler, addr string) http.Handler {
+	configured, _, _ := net.SplitHostPort(addr)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)
 		if err != nil {

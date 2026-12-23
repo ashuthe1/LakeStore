@@ -1,16 +1,19 @@
 // Plays a story: a list of steps, each with a scene for the picture and parcels
 // that move between its parts.
 //
-// step: {title, text, detail, us, hops, scene, now, marks}
+// step: {title, text, detail, code, us, hops, scene, now, marks}
 //   hops   phases of [from, to, label], each phase moving at the same time
 //   scene  what changes in the picture once the parcels have arrived
+//   code   the functions that run, see codeRefs in server/source.go; main is
+//          the one to open first
 //   now    places the step is about
 //   marks  place -> {cls, note}, kept for the rest of the story
 import { $, h, flatten, micros } from "./util.js";
 import { renderPicture, send, setAnswer } from "./picture.js";
+import { codeView } from "./code.js";
 
 const HOP_MS = 900;
-const player = { steps: [], at: -1, pinned: false, playing: false, token: 0, chapter: "", fast: false };
+const player = { steps: [], at: -1, pinned: false, playing: false, token: 0, chapter: "", fast: false, mode: "detail" };
 
 // Whatever the user started last wins: a run that finds itself outdated after
 // waiting for the network gives up.
@@ -65,6 +68,11 @@ export function say(...content) {
   $("#story").replaceChildren(...flatten(content));
 }
 
+function setMode(mode, button) {
+  player.mode = $("#story").dataset.mode = mode;
+  for (const b of button.parentElement.children) b.setAttribute("aria-pressed", b === button);
+}
+
 const ICONS = {
   back: "M11 3 5 8l6 5z M3 3h1.5v10H3z", next: "M5 3l6 5-6 5z M11.5 3H13v10h-1.5z",
   play: "M4 2.5 13 8l-9 5.5z", pause: "M4 3h3v10H4z M9 3h3v10H9z", again: "M8 3a5 5 0 1 0 4.8 6.4l-1.5-.4A3.5 3.5 0 1 1 8 4.5V7l4-3.2L8 .8z",
@@ -98,13 +106,17 @@ export function tell({ title, steps, next = [] }) {
       h("div", { class: "controls" },
         iconButton("back", "Previous step (left arrow)", () => jump(player.at - 1)), player.toggle,
         iconButton("next", "Next step (right arrow)", () => jump(player.at + 1)), player.count, speed),
-      h("div", { class: "progress" }, player.bar)),
+      h("div", { class: "progress" }, player.bar),
+      h("div", { class: "segments modes", role: "group", "aria-label": "Show for each step" },
+        [["detail", "The data"], ["code", "The code"]].map(([mode, label]) =>
+          h("button", { "aria-pressed": player.mode === mode, onclick: e => setMode(mode, e.target) }, label)))),
     h("ol", { class: "steps" }, steps.map((s, i) => h("li", {},
       h("button", { onclick: () => jump(i) }, h("b", {}, s.title), s.us != null && h("small", {}, micros(s.us))),
-      h("div", { class: "body" }, h("p", {}, s.text), s.detail)))),
+      h("div", { class: "body" }, h("p", {}, s.text), h("div", { class: "detail" }, s.detail), s.code && codeView(s.code, s.main))))),
     h("div", { class: "after" }, next.map(([label, action], i) =>
       h("button", { class: i === 0 && "primary", onclick: () => { player.chapter = ""; action(); } }, label)),
       h("button", { onclick: () => { begin(); goLive(); idle(); } }, "Back to live")));
+  $("#story").dataset.mode = player.mode;
   $("#story").scrollTop = 0;
   run(0);
   return played;
@@ -124,7 +136,7 @@ export const setIdle = fn => { idleContent = fn; };
 export const idle = () => say(...idleContent());
 
 const pause = ms => new Promise(r => setTimeout(r, player.fast ? ms / 2.5 : ms));
-const readingTime = s => Math.max(1500, 34 * (s.text.length + (s.detail?.textContent.length ?? 0)));
+const readingTime = s => player.mode === "code" ? 6000 : Math.max(1500, 34 * s.text.length + 18 * (s.detail?.textContent.length ?? 0));
 
 async function run(from) {
   const token = ++player.token;

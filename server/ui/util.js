@@ -39,3 +39,16 @@ export const isInternal = key => key.startsWith("\0");
 export const showKey = key => isInternal(key) ? "(internal: applied index)" : key;
 export const showValue = e => isInternal(e.key)
   ? num([...e.value].reduce((n, c) => n * 256 + c.charCodeAt(0), 0)) : e.value ?? "";
+
+export function initTips() {
+  const tip = $("#tip");
+  document.addEventListener("pointermove", e => {
+    const text = e.target.closest?.("[data-tip]")?.dataset.tip;
+    tip.hidden = !text;
+    if (!text) return;
+    tip.textContent = text;
+    const { width, height } = tip.getBoundingClientRect();
+    tip.style.left = `${Math.min(e.clientX + 14, innerWidth - width - 8)}px`;
+    tip.style.top = `${e.clientY + 18 + height > innerHeight ? e.clientY - height - 10 : e.clientY + 18}px`;
+  });
+}

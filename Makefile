@@ -4,8 +4,8 @@
 #   make build         build lakestored + lakectl into ./bin
 #   make test          run the full test matrix (C++ engine, raft, cgo, cluster)
 #   make bench         run storage engine microbenchmarks
-#   make demo          start a local 3-node cluster with the inspector UI
-#   make cluster-up    start one without it, at full speed (data under ./data)
+#   make cluster-up    start a local 3-node cluster and a page to use it
+#   make demo          the same, also showing how it works inside
 #   make cluster-down  stop either
 #   make clean         remove build artifacts, binaries, and local cluster data
 

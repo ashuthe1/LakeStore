@@ -214,7 +214,7 @@ function renderStorage(s, marks, node) {
     h("div", { class: `level${w.cls}`, "data-place": "wal" },
       h("div", { class: "name" }, h("b", {}, "Write-ahead log"), h("small", {}, `${wal.file}.log, ${bytes(wal.bytes)}`)),
       h("div", { class: "files" }, wal.records.length
-        ? wal.records.map(r => h("div", { class: `record${r.key === s.key && r.seq === newest ? " own" : ""}`, "data-tip": `Sequence ${num(r.seq)}, ${bytes(r.bytes)}` },
+        ? wal.records.map(r => h("div", { class: `record${r.key === s.key && r.seq >= (newest ?? 0) ? " own" : ""}`, "data-tip": `Sequence ${num(r.seq)}, ${bytes(r.bytes)}` },
           isInternal(r.key) ? "new leader" : r.type === "DEL" ? `${r.key} deleted` : `${r.key} = ${r.value}`, r.count > 2 && ` +${num(r.count - 2)}`))
         : h("span", { class: "empty" }, "Empty"))),
     ...s.levels.slice(0, Math.max(3, Math.min(7, deepest + 1))).map(l => renderLevel(l, s.key, newest, marks, node)));

@@ -1,4 +1,4 @@
-import { $, h, num } from "./util.js";
+import { $, h, num, initTips } from "./util.js";
 import { nodes, view, leader, live, discover, pollAll, onLeader } from "./cluster.js";
 import { buildPicture, renderPicture, animateTraffic, setFault, setAnswer } from "./picture.js";
 import { currentScene, isPinned, goLive, say, idle, setIdle, setChapter, begin, isLatest } from "./player.js";
@@ -116,16 +116,7 @@ $("#pause").addEventListener("click", e => {
   e.target.setAttribute("aria-pressed", view.paused);
 });
 
-const tip = $("#tip");
-document.addEventListener("pointermove", e => {
-  const text = e.target.closest?.("[data-tip]")?.dataset.tip;
-  tip.hidden = !text;
-  if (!text) return;
-  tip.textContent = text;
-  const { width, height } = tip.getBoundingClientRect();
-  tip.style.left = `${Math.min(e.clientX + 14, innerWidth - width - 8)}px`;
-  tip.style.top = `${e.clientY + 18 + height > innerHeight ? e.clientY - height - 10 : e.clientY + 18}px`;
-});
+initTips();
 
 try {
   await discover();
@@ -139,6 +130,12 @@ try {
     onFile: openFile,
   });
   idle();
+  const asked = new URLSearchParams(location.search).get("get");
+  if (asked) {
+    history.replaceState(null, "", "/");
+    $("#op").key.value = asked;
+    refresh().then(() => runRead(asked));
+  }
   for (;;) {
     if (!view.paused && !document.hidden) await refresh();
     await new Promise(r => setTimeout(r, POLL_MS));

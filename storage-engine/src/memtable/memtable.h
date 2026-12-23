@@ -47,6 +47,10 @@ public:
     bool IsEmpty() const { return memory_usage_.load(std::memory_order_relaxed) == 0; }
     size_t NumEntries() const { return num_entries_.load(std::memory_order_relaxed); }
     
+    std::vector<SkipList::PathLevel> TracePath(const InternalKey& target, size_t* comparisons) const {
+        return table_.TracePath(target, comparisons);
+    }
+
     // Returns the unified Iterator interface. Ownership transferred to caller.
     Iterator* NewIterator() const;
 

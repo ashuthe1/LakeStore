@@ -8,8 +8,10 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -439,5 +441,109 @@ func TestNothingIsTrackedWithoutInspector(t *testing.T) {
 	}
 	if node.history != nil || !strings.Contains(state, `"gets":0`) || !strings.Contains(state, `"writes":0`) {
 		t.Fatal("a node without an inspector is keeping records")
+	}
+}
+
+// The inspector shows real source. Renaming a function or a line it points at
+// must fail here rather than in the browser.
+func TestEveryStoryStepHasItsCode(t *testing.T) {
+	code, err := loadCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stories, err := uiFiles.ReadFile("ui/stories.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	used := 0
+	for _, list := range regexp.MustCompile(`code: [^{}\n]*?\[[^\]]*\](?: : \[[^\]]*\])?`).FindAllString(string(stories), -1) {
+		for _, id := range regexp.MustCompile(`"(\w+)"`).FindAllStringSubmatch(list, -1) {
+			if id[1] == "bloom_skip" {
+				continue
+			}
+			used++
+			if s, ok := code[id[1]]; !ok || len(s.Marks) == 0 || !strings.Contains(s.Code, "\n") {
+				t.Errorf("stories.js refers to %q, which has no usable code", id[1])
+			}
+		}
+	}
+	if used < 30 {
+		t.Fatalf("found only %d references, so the pattern is probably off", used)
+	}
+}
+
+func TestDataPageWorksWithoutInspector(t *testing.T) {
+	c := startCluster(t, 3)
+	c.waitForLeader()
+	addr := freePorts(t, 1)[0]
+	id := c.waitForLeader()%3 + 1 // a follower has to forward everything
+	c.stopNode(id)
+	c.httpAddr = addr
+	c.startNode(id)
+	base := "http://" + addr
+
+	do := func(method, query, body string) (int, map[string]any, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, base+query, strings.NewReader(body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		var out map[string]any
+		json.Unmarshal(raw, &out)
+		return resp.StatusCode, out, string(raw)
+	}
+
+	for _, k := range []string{"a/1", "a/2", "a/3", "b"} {
+		if code, out, _ := do("PUT", "/api/kv?key="+url.QueryEscape(k), "value of "+k); code != 200 {
+			t.Fatalf("put %s: %d %v", k, code, out)
+		}
+	}
+	if code, out, _ := do("GET", "/api/kv?key=a/2", ""); code != 200 || out["value"] != "value of a/2" {
+		t.Fatalf("get: %d %v", code, out)
+	}
+	if code, _, raw := do("GET", "/api/kv?key=a/2&raw=1", ""); code != 200 || raw != "value of a/2" {
+		t.Fatalf("raw get: %d %q", code, raw)
+	}
+	if code, out, _ := do("GET", "/api/kv?key=nope", ""); code != 404 || out["found"] != false {
+		t.Fatalf("missing key: %d %v", code, out)
+	}
+	if code, _, _ := do("PUT", "/api/kv?key=", "x"); code != 400 {
+		t.Fatalf("empty key: %d", code)
+	}
+
+	list := func(query string) (keys []string, more bool) {
+		_, out, raw := do("GET", "/api/keys?"+query, "")
+		if out["keys"] == nil {
+			t.Fatalf("list %s: %s", query, raw)
+		}
+		for _, k := range out["keys"].([]any) {
+			keys = append(keys, k.(map[string]any)["key"].(string))
+		}
+		return keys, out["more"].(bool)
+	}
+	if keys, more := list("prefix=a/&limit=2"); fmt.Sprint(keys) != "[a/1 a/2]" || !more {
+		t.Fatalf("first page: %v, more %v", keys, more)
+	}
+	if keys, more := list("prefix=a/&limit=2&after=a/2"); fmt.Sprint(keys) != "[a/3]" || more {
+		t.Fatalf("second page: %v, more %v", keys, more)
+	}
+
+	if code, _, _ := do("DELETE", "/api/kv?key=b", ""); code != 200 {
+		t.Fatalf("delete: %d", code)
+	}
+	if code, _, _ := do("GET", "/api/kv?key=b", ""); code != 404 {
+		t.Fatalf("deleted key: %d", code)
+	}
+	if code, _, raw := do("GET", "/", ""); code != 200 || !strings.Contains(raw, "LakeStore Data") {
+		t.Fatalf("page: %d", code)
+	}
+	if code, _, _ := do("GET", "/api/state", ""); code != 404 {
+		t.Fatalf("inspector is reachable without demo mode: %d", code)
+	}
+	if c.nodes[id].history != nil {
+		t.Fatal("the data page turned tracking on")
 	}
 }

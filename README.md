@@ -48,8 +48,8 @@ Prerequisites: CMake ≥ 3.20, a C++17 compiler, Go ≥ 1.22.
 
 ```sh
 make build          # builds the C++ engine, then lakestored + lakectl into ./bin
-make demo           # 3 nodes on 127.0.0.1:7101-7103, plus a UI that shows them work
-                    # (or `make cluster-up` for the same without UI and tracking)
+make cluster-up     # starts a local 3-node cluster on 127.0.0.1:7101-7103
+                    # and a page to use it at http://127.0.0.1:8101/data
 
 ./bin/lakectl put hello world
 ./bin/lakectl get hello
@@ -98,7 +98,7 @@ go test ./server/ -run TestClusterLeaderFailover -v
 ### Manual verification drills
 
 Everything below runs against a local cluster. Most of it can also be done, and
-watched, in demo mode at http://127.0.0.1:8101.
+watched, in demo mode.
 
 ```sh
 make demo                                 # flushes every 4MB
@@ -175,15 +175,36 @@ ls -lh data/node1/engine/                 # .ldb SSTables, one .log WAL, MANIFES
 Old WALs are deleted after each flush; `.ldb` files appear and are merged.
 The inspector (next section) shows all of this live, decoded.
 
-## Demo mode: watch the cluster work
+## The data page: get and set keys in the browser
+
+`make cluster-up` serves a page at http://127.0.0.1:8101/data where you can find,
+read, write and delete keys, and copy the matching `lakectl`, `curl` or Go call.
+It is a client like any other: requests go through the Go client library and gRPC,
+so it works on every node, including followers.
+
+The same as an HTTP API, on any node started with `--http-listen`:
+
+```sh
+curl -X PUT 'http://127.0.0.1:8101/api/kv?key=city' --data-binary Paris
+curl 'http://127.0.0.1:8101/api/kv?key=city'            # JSON with timing
+curl 'http://127.0.0.1:8101/api/kv?key=city&raw=1'      # just the value
+curl 'http://127.0.0.1:8101/api/kv?key=city&stale=1'    # from any node, may lag
+curl 'http://127.0.0.1:8101/api/keys?prefix=user:&limit=20'
+curl -X DELETE 'http://127.0.0.1:8101/api/kv?key=city'
+```
+
+There is no authentication, so keep it on localhost. Requests from other websites
+are refused.
+
+## Demo mode: watch how it works
 
 ```sh
 make demo       # then open http://127.0.0.1:8101
 ```
 
-Demo mode is a normal cluster in which every node also tracks what it does and
-serves an inspector (`--debug-listen`). Without that flag, as in
-`make cluster-up`, nothing is recorded and the tracking costs nothing.
+Demo mode is a normal cluster running the same code. In addition every node
+tracks what it does and serves an inspector (`--debug-listen` instead of
+`--http-listen`). Otherwise nothing is recorded, and the tracking costs nothing.
 
 The page is one picture of the whole system with your data in it: the client, the
 Raft log of every node, and the storage engine of one of them, from the
@@ -195,6 +216,11 @@ write-ahead log and the memtable down to the files of every level.
   log and the memtable. A read shows each place that is searched and why files
   are skipped: key range, bloom filter, index, block, cache.
 - The arrow keys step through a story and space pauses it.
+- **The data** shows what a step works on: the message to the followers, who has
+  the entry, the record in the log, the way through the skip list, the bits of the
+  bloom filter, the index entries and the neighbors in the block.
+- **The code** shows the functions that ran, in order, with the lines that do the
+  work. It is cut from the source the binary was built from.
 - **Write memtable to disk** and **Merge a level down** do right away what the
   engine would do later, and show which versions of the key survive.
 - **Play the tour** goes through the life of one key: written, moved to disk,
@@ -307,6 +333,7 @@ client/           leader-following Go client
 cmd/lakestored    server binary
 cmd/lakectl       CLI client
 internal/rpc      gRPC settings shared by server and client
+source.go         embeds the source for the inspector
 api/              protobuf definitions + generated stubs
 scripts/          local cluster helpers
 ```

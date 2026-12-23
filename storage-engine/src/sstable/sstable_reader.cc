@@ -327,17 +327,29 @@ Status SSTableReader::DebugJSON(std::string* out, size_t max_entries) const {
 
 Status SSTableReader::Probe(const Slice& user_key, const LRUCache* cache, size_t max_versions,
                             TableProbe* probe) const {
+    constexpr size_t kAround = 2;
     *probe = TableProbe();
     probe->bloom_maybe = MayContain(user_key);
+    probe->bloom_probes = BloomFilter::Probes(filter_data_, user_key);
+    probe->bloom_bits = filter_data_.empty() ? 0 : (filter_data_.size() - 1) * 8;
 
     InternalKey newest{user_key.ToString(), kMaxSequenceNumber, kTypeValue};
     std::string target = newest.Encode();
+    auto version = [](const lakestore::Iterator* it) {
+        uint64_t tag = ExtractTag(it->key());
+        return KeyVersion{tag >> 8, static_cast<ValueType>(tag & 0xff), it->value().ToString()};
+    };
 
     std::unique_ptr<lakestore::Iterator> index(index_block_->NewIterator());
     for (index->SeekToFirst(); index->Valid(); index->Next()) {
-        probe->block_count++;
-        if (probe->block != 0 || CompareEncodedInternalKeys(index->key(), Slice(target)) < 0) continue;
-        probe->block = probe->block_count;
+        size_t number = ++probe->block_count;
+        bool before = CompareEncodedInternalKeys(index->key(), Slice(target)) < 0;
+        if (before || probe->block == 0 || number == probe->block + 1) {
+            probe->index.push_back({number, ExtractUserKey(index->key()).ToString()});
+            if (before && probe->index.size() > 1) probe->index.erase(probe->index.begin());
+        }
+        if (before || probe->block != 0) continue;
+        probe->block = number;
 
         Slice handle = index->value();
         uint64_t offset;
@@ -349,8 +361,15 @@ Status SSTableReader::Probe(const Slice& user_key, const LRUCache* cache, size_t
         Status s = ReadBlock(offset, probe->block_size, &raw);
         if (!s.ok()) return s;
         std::unique_ptr<Block> block(raw);
-        std::unique_ptr<lakestore::Iterator> entries(block->NewIterator());
-        for (entries->SeekToFirst(); entries->Valid(); entries->Next()) probe->block_entries++;
+        std::unique_ptr<lakestore::Iterator> it(block->NewIterator());
+        size_t after = 0;
+        for (it->SeekToFirst(); it->Valid(); it->Next()) {
+            probe->block_entries++;
+            int order = ExtractUserKey(it->key()).compare(user_key);
+            if (order >= 0 && ++after > kAround + 1) continue;
+            probe->entries.push_back({ExtractUserKey(it->key()).ToString(), version(it.get())});
+            if (order < 0 && probe->entries.size() > kAround) probe->entries.erase(probe->entries.begin());
+        }
     }
 
     ReadOptions uncached;
@@ -358,8 +377,7 @@ Status SSTableReader::Probe(const Slice& user_key, const LRUCache* cache, size_t
     std::unique_ptr<lakestore::Iterator> it(NewIterator(uncached));
     for (it->Seek(Slice(target)); it->Valid() && probe->versions.size() < max_versions; it->Next()) {
         if (ExtractUserKey(it->key()) != user_key) break;
-        uint64_t tag = ExtractTag(it->key());
-        probe->versions.push_back({tag >> 8, static_cast<ValueType>(tag & 0xff), it->value().ToString()});
+        probe->versions.push_back(version(it.get()));
     }
     return it->status();
 }

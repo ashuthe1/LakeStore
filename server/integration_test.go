@@ -49,6 +49,7 @@ type testCluster struct {
 	nodes             map[uint64]*Node
 	snapshotThreshold uint64
 	debugAddr         string
+	httpAddr          string
 }
 
 func startCluster(t *testing.T, n int) *testCluster {
@@ -94,6 +95,7 @@ func (c *testCluster) startNode(id uint64) {
 		ListenAddr:        c.peers[id],
 		Peers:             c.peers,
 		DebugAddr:         c.debugAddr,
+		HTTPAddr:          c.httpAddr,
 		DataDir:           filepath.Join(c.dir, fmt.Sprintf("node%d", id)),
 		SnapshotThreshold: c.snapshotThreshold,
 		EngineOptions:     &engine.Options{WriteBufferSize: 1 << 20},
