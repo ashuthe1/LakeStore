@@ -51,11 +51,18 @@ public:
 
     // Blocks until every memtable is flushed and no compaction is pending.
     Status FlushAll();
+    // Writes the current memtable to L0 without waiting for compactions.
+    Status FlushMemTable();
+    // Compacts the first level that has files into the next one, whether or
+    // not it is due.
+    Status CompactDown();
 
     // Introspection for the inspector UI (db_debug.cc). None of these touch
     // the block cache or write anything.
     void DebugJSON(std::string* out, size_t max_entries);
     void DebugGetJSON(const Slice& key, std::string* out);
+    // Every stored version of key, with its surroundings in each component.
+    void DebugKeyJSON(const Slice& key, std::string* out);
     Status DebugSSTableJSON(uint64_t file_number, std::string* out);
     Status DebugWALJSON(uint64_t file_number, std::string* out);
     Status DebugManifestJSON(uint64_t file_number, std::string* out);
@@ -80,6 +87,16 @@ private:
         int64_t ts_ms;
         std::string type;
         std::string detail; // JSON object
+    };
+
+    // Start of a recent WAL record, kept while tracking.
+    struct LogRecord {
+        SequenceNumber seq;
+        uint32_t count;
+        size_t bytes;
+        ValueType type;
+        std::string key;
+        std::string value;
     };
 
     struct ReadView {
@@ -113,11 +130,13 @@ private:
     Status InstallVersion(VersionEdit* edit);
     void RemoveObsoleteFiles();
     void RecordEvent(const char* type, std::string detail);
+    void RecordLogAppend(SequenceNumber seq, uint32_t count, Slice payload);
 
     std::mutex mutex_;
     std::condition_variable bg_cv_;      // background state changed
     std::condition_variable bg_work_cv_; // wakes the background thread
     bool bg_work_pending_ = false;
+    bool compact_down_ = false;
     Status bg_error_; // sticky: once set, all writes fail
     std::atomic<bool> shutting_down_{false};
     std::atomic<bool> has_imm_{false};
@@ -146,6 +165,7 @@ private:
     uint64_t imm_log_file_number_ = 0; // log backing imm_
 
     std::deque<Event> events_;
+    std::deque<LogRecord> recent_log_;
     uint64_t next_event_id_ = 1;
     std::string bg_activity_ = "idle";
 

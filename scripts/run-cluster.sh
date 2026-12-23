@@ -55,9 +55,15 @@ for id in "${ids[@]}"; do
     started+=("$id")
 done
 
-sleep 0.5
+answers() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
 for id in ${started[@]+"${started[@]}"}; do
     pid="$(cat "data/node${id}.pid")"
+    port=$((demo == 1 ? 8100 + id : 7100 + id))
+    for _ in $(seq 100); do
+        if answers "$port" || ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 0.1
+    done
     if kill -0 "$pid" 2>/dev/null; then
         echo "node $id is up (pid $pid)"
     else

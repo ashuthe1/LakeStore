@@ -39,6 +39,10 @@ void lakestore_close(lakestore_t* db);
 
 // Blocks until all memtables are flushed and compactions settle.
 char* lakestore_flush(lakestore_t* db);
+// Writes the memtable to L0 without waiting for compactions.
+char* lakestore_flush_memtable(lakestore_t* db);
+// Compacts the first level that has files into the next one.
+char* lakestore_compact_down(lakestore_t* db);
 
 // --- Point operations ---
 // Writes a key-value pair. sync != 0 forces an fsync of the WAL.
@@ -87,6 +91,8 @@ char* lakestore_iter_get_error(const lakestore_iterator_t* it);
 char* lakestore_debug_json(lakestore_t* db, size_t max_entries);
 // Explains which layers a lookup of key visits and what each one answers.
 char* lakestore_debug_get_json(lakestore_t* db, const char* key, size_t key_len);
+// Lists every stored version of key and what surrounds it in each component.
+char* lakestore_debug_key_json(lakestore_t* db, const char* key, size_t key_len);
 // Dumps the entries + physical structure of one SSTable as malloc'd JSON
 // into *json. Returns NULL on success or an error string.
 char* lakestore_debug_sst_json(lakestore_t* db, uint64_t file_number, char** json);

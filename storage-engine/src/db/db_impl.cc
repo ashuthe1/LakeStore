@@ -17,6 +17,7 @@ namespace {
 
 constexpr size_t kMaxGroupBytes = 1 << 20;
 constexpr size_t kMaxEvents = 200;
+constexpr size_t kRecentLogRecords = 5;
 
 int64_t NowMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -199,6 +200,7 @@ Status DBImpl::RotateMemTable() {
     mem_ = std::make_shared<MemTable>();
     wal_ = std::move(new_wal);
     log_file_number_ = number;
+    recent_log_.clear();
     MaybeScheduleCompaction();
     return Status::OK();
 }
@@ -288,6 +290,9 @@ Status DBImpl::Write(const WriteOptions& opts, WriteBatch* batch) {
                 stat_user_bytes_.fetch_add(bytes, std::memory_order_relaxed);
                 stat_writes_.fetch_add(group_size, std::memory_order_relaxed);
                 stat_write_groups_.fetch_add(1, std::memory_order_relaxed);
+                if (!opts.disable_wal) {
+                    RecordLogAppend(base, static_cast<uint32_t>(next - base), Slice(*payload));
+                }
             }
         } else {
             bg_error_ = s;
@@ -381,9 +386,27 @@ void DBImpl::RecordEvent(const char* type, std::string detail) {
     if (events_.size() > kMaxEvents) events_.pop_front();
 }
 
+void DBImpl::RecordLogAppend(SequenceNumber seq, uint32_t count, Slice payload) {
+    LogRecord r{seq, count, payload.size + 12, kTypeDeletion, "", ""};
+    if (payload.size == 0) return;
+    r.type = static_cast<ValueType>(payload.data[0]);
+    payload.data++;
+    payload.size--;
+    uint32_t len;
+    if (!GetVarint32(&payload, &len) || payload.size < len) return;
+    r.key.assign(payload.data, len);
+    payload.data += len;
+    payload.size -= len;
+    if (r.type == kTypeValue && GetVarint32(&payload, &len) && payload.size >= len) {
+        r.value.assign(payload.data, std::min<size_t>(len, 64));
+    }
+    recent_log_.push_back(std::move(r));
+    if (recent_log_.size() > kRecentLogRecords) recent_log_.pop_front();
+}
+
 void DBImpl::MaybeScheduleCompaction() {
     if (shutting_down_ || !bg_error_.ok()) return;
-    if (imm_ != nullptr || current_version_->PickCompactionLevel(options_) >= 0) {
+    if (imm_ != nullptr || compact_down_ || current_version_->PickCompactionLevel(options_) >= 0) {
         bg_work_pending_ = true;
         bg_work_cv_.notify_one();
     }
@@ -418,6 +441,17 @@ Status DBImpl::BackgroundCompaction(std::unique_lock<std::mutex>& lock) {
 
     int level = current_version_->PickCompactionLevel(options_);
     if (level >= 0) return DoMajorCompaction(lock, level);
+    if (compact_down_) {
+        Status s;
+        for (level = 0; level < kNumLevels - 1; level++) {
+            if (!current_version_->Files(level).empty()) {
+                s = DoMajorCompaction(lock, level);
+                break;
+            }
+        }
+        compact_down_ = false;
+        return s;
+    }
     return Status::OK();
 }
 
@@ -661,6 +695,22 @@ void DBImpl::RemoveObsoleteFiles() {
         }
     }
     for (const auto& path : doomed) std::filesystem::remove(path, ec);
+}
+
+Status DBImpl::FlushMemTable() {
+    Status s = Write(WriteOptions(), nullptr);
+    if (!s.ok()) return s;
+    std::unique_lock<std::mutex> lock(mutex_);
+    bg_cv_.wait(lock, [&] { return imm_ == nullptr || !bg_error_.ok(); });
+    return bg_error_;
+}
+
+Status DBImpl::CompactDown() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    compact_down_ = true;
+    MaybeScheduleCompaction();
+    bg_cv_.wait(lock, [&] { return !compact_down_ || !bg_error_.ok(); });
+    return bg_error_;
 }
 
 Status DBImpl::FlushAll() {

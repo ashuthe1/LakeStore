@@ -185,32 +185,36 @@ Demo mode is a normal cluster in which every node also tracks what it does and
 serves an inspector (`--debug-listen`). Without that flag, as in
 `make cluster-up`, nothing is recorded and the tracking costs nothing.
 
-- **How a request flows.** One lane per node, saying whether it is up and
-  whether it is the leader, a follower or a candidate, and one column per stage:
-  Raft log, committed, memtable, L0, deeper levels. Put, get or delete a key and
-  follow it through the map in slow motion, with an explanation and the real
-  time of every step. *Generate load* shows the same in bulk, including flushes
-  and compactions.
-- **Trouble.** *Cut network* isolates a node from the others and *Delay* slows
-  its Raft traffic down, so you can cause elections and lag without killing
-  anything.
-- **Replicated log.** The logs of all nodes lined up by position, each entry
-  marked as applied, committed or not committed yet. Cut the leader off during a
-  load and you can see its log diverge, and get repaired once it is back.
-- **What happened.** One timeline of elections, votes, log repairs, snapshots,
-  flushes, compactions and stalls across all nodes.
-- **Inside a node.** The LSM tree with its levels and budgets, the decoded Raft
-  log, the memtable with its MVCC versions, and a decoder for every file on
-  disk.
+The page is one picture of the whole system with your data in it: the client, the
+Raft log of every node, and the storage engine of one of them, from the
+write-ahead log and the memtable down to the files of every level.
 
-Something to try: generate load, press *Cut network* on the leader halfway
-through, and read the timeline from the bottom up.
+- **Set, Get and Delete** play as a story. The key travels through the picture
+  while each step is explained, with the time it really took. A write goes from
+  the leader's log to the followers, is committed, and ends up in the write-ahead
+  log and the memtable. A read shows each place that is searched and why files
+  are skipped: key range, bloom filter, index, block, cache.
+- The arrow keys step through a story and space pauses it.
+- **Write memtable to disk** and **Merge a level down** do right away what the
+  engine would do later, and show which versions of the key survive.
+- **Play the tour** goes through the life of one key: written, moved to disk,
+  overwritten, merged, and read back from memory and from files.
+- **Generate load** shows the same in bulk.
+- **Cut network** isolates a node and the delay slows its Raft traffic down, so
+  you can cause elections and lag without killing anything. Every node says
+  whether it is up, and whether it is the leader, a follower or a candidate.
+- Below the picture there is a timeline of everything that happened on all nodes,
+  and the insides of one node: counters, decoded Raft log, memtable, and a
+  decoder for every file on disk.
+
+Something to try: generate load, cut off the leader halfway through, and watch its
+uncommitted entries get replaced once you reconnect it.
 
 The inspector can write keys and inject faults, so keep it on localhost. It
 refuses requests coming from other websites. For scripting:
-`GET /api/state`, `GET /api/trace?index=&term=`, `GET /api/explain?key=`,
+`GET /api/state?key=`, `GET /api/trace?index=&term=`, `GET /api/explain?key=`,
 `GET /api/file?dir=engine|raft&name=`, `POST /api/op`, `POST /api/load`,
-`POST /api/fault`.
+`POST /api/storage`, `POST /api/fault`.
 
 ## Benchmarking
 

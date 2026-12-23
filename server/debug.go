@@ -132,6 +132,7 @@ func (n *Node) startDebugServer(addr string) error {
 	mux.HandleFunc("POST /api/op", n.handleDebugOp)
 	mux.HandleFunc("POST /api/load", n.handleDebugLoad)
 	mux.HandleFunc("POST /api/fault", n.handleFault)
+	mux.HandleFunc("POST /api/storage", n.handleStorage)
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -266,7 +267,17 @@ func (n *Node) handleState(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
+	var storage json.RawMessage
+	if key := r.URL.Query().Get("key"); key != "" {
+		out, err := n.fsm.debug(func(db *engine.DB) (string, error) { return db.DebugKeyJSON([]byte(key)) })
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		storage = json.RawMessage(out)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"storage":            storage,
 		"node_id":            n.cfg.ID,
 		"listen_addr":        n.cfg.ListenAddr,
 		"peers":              n.cfg.Peers,
@@ -442,13 +453,15 @@ func (n *Node) handleDebugOp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		confirmed := time.Now()
-		val, found, err := n.fsm.Get(key)
-		done := time.Now()
+		// Explained before the read, which puts the block into the cache.
+		path, err := n.explain(key)
 		if err != nil {
 			n.writeOpError(w, err)
 			return
 		}
-		path, err := n.explain(key)
+		reading := time.Now()
+		val, found, err := n.fsm.Get(key)
+		done := confirmed.Add(time.Since(reading))
 		if err != nil {
 			n.writeOpError(w, err)
 			return
@@ -566,6 +579,26 @@ func (n *Node) handleDebugLoad(w http.ResponseWriter, r *http.Request) {
 		"duration_ms": elapsed.Milliseconds(),
 		"ops_per_sec": int(float64(done.Load()) / elapsed.Seconds()),
 	})
+}
+
+// handleStorage does right away what the engine would do on its own later:
+// flush the memtable, or compact the first level that has files.
+func (n *Node) handleStorage(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Action string }
+	actions := map[string]func(*engine.DB) error{
+		"flush":   (*engine.DB).FlushMemtable,
+		"compact": (*engine.DB).CompactDown,
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || actions[req.Action] == nil {
+		writeError(w, http.StatusBadRequest, "need {action: flush|compact}")
+		return
+	}
+	_, err := n.fsm.debug(func(db *engine.DB) (string, error) { return "", actions[req.Action](db) })
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // handleFault cuts this node off from its peers or slows its Raft traffic

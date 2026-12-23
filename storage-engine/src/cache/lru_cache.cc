@@ -85,6 +85,11 @@ void LRUCacheShard::Evict() {
     }
 }
 
+bool LRUCacheShard::Contains(const CacheKey& key) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return table_.count(key) > 0;
+}
+
 size_t LRUCacheShard::TotalCharge() const {
     std::lock_guard<std::mutex> lock(mu_);
     return usage_;
@@ -105,6 +110,10 @@ std::shared_ptr<Block> LRUCache::Lookup(uint64_t file_number, uint64_t offset) {
 
 void LRUCache::Insert(uint64_t file_number, uint64_t offset, std::shared_ptr<Block> block, size_t charge) {
     shards_[Shard(file_number, offset)]->Insert({file_number, offset}, std::move(block), charge);
+}
+
+bool LRUCache::Contains(uint64_t file_number, uint64_t offset) const {
+    return shards_[Shard(file_number, offset)]->Contains({file_number, offset});
 }
 
 size_t LRUCache::TotalCharge() const {

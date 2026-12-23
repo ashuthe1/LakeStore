@@ -102,6 +102,23 @@ func (db *DB) Flush() error {
 	return toErr(C.lakestore_flush(db.ptr))
 }
 
+// FlushMemtable writes the memtable to L0 without waiting for compactions.
+func (db *DB) FlushMemtable() error {
+	if db.ptr == nil {
+		return ErrClosed
+	}
+	return toErr(C.lakestore_flush_memtable(db.ptr))
+}
+
+// CompactDown compacts the first level that has files into the next one,
+// whether or not it is due.
+func (db *DB) CompactDown() error {
+	if db.ptr == nil {
+		return ErrClosed
+	}
+	return toErr(C.lakestore_compact_down(db.ptr))
+}
+
 func bytePtr(b []byte) *C.char {
 	if len(b) == 0 {
 		// C API tolerates any non-nil pointer with length 0.
@@ -255,6 +272,18 @@ func (db *DB) DebugGetJSON(key []byte) (string, error) {
 		return "", ErrClosed
 	}
 	cjson := C.lakestore_debug_get_json(db.ptr, bytePtr(key), C.size_t(len(key)))
+	runtime.KeepAlive(key)
+	defer C.lakestore_free(unsafe.Pointer(cjson))
+	return C.GoString(cjson), nil
+}
+
+// DebugKeyJSON lists every stored version of key, with what surrounds it in the
+// log, the memtables and the levels.
+func (db *DB) DebugKeyJSON(key []byte) (string, error) {
+	if db.ptr == nil {
+		return "", ErrClosed
+	}
+	cjson := C.lakestore_debug_key_json(db.ptr, bytePtr(key), C.size_t(len(key)))
 	runtime.KeepAlive(key)
 	defer C.lakestore_free(unsafe.Pointer(cjson))
 	return C.GoString(cjson), nil

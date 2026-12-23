@@ -351,3 +351,46 @@ TEST_F(RegressionTest, DebugGetExplainsTheReadPath) {
     db->DebugGetJSON("a", &out);
     EXPECT_NE(out.find("\"outcome\":\"deleted\""), std::string::npos) << out;
 }
+
+TEST_F(RegressionTest, DebugKeyFollowsVersionsThroughTheTree) {
+    auto dump = [&](const char* key) {
+        std::string out;
+        db->DebugKeyJSON(key, &out);
+        return out;
+    };
+    auto count = [](const std::string& s, const std::string& what) {
+        size_t n = 0;
+        for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) n++;
+        return n;
+    };
+
+    ASSERT_TRUE(db->Put(wopts, "a", "x").ok());
+    ASSERT_TRUE(db->Put(wopts, "city", "Paris").ok());
+    ASSERT_TRUE(db->Put(wopts, "z", "x").ok());
+    std::string s = dump("city");
+    EXPECT_EQ(count(s, "\"value\":\"Paris\""), 2u) << s; // log and memtable
+    EXPECT_NE(s.find("\"key\":\"a\""), std::string::npos) << s;
+
+    ASSERT_TRUE(db->FlushMemTable().ok());
+    ASSERT_TRUE(db->Put(wopts, "city", "Rome").ok());
+    s = dump("city");
+    EXPECT_EQ(count(s, "Paris"), 1u) << s;
+    EXPECT_EQ(count(s, "Rome"), 2u) << s;
+
+    ASSERT_TRUE(db->FlushMemTable().ok());
+    ASSERT_TRUE(db->CompactDown().ok());
+    s = dump("city");
+    EXPECT_EQ(count(s, "Paris"), 0u) << s;
+    EXPECT_EQ(count(s, "Rome"), 1u) << s;
+    EXPECT_EQ(count(s, "\"covers\":true"), 1u) << s;
+
+    db->DebugGetJSON("city", &s);
+    EXPECT_NE(s.find("\"where\":\"L1\""), std::string::npos) << s;
+    EXPECT_NE(s.find("\"block\":1,\"block_count\":1"), std::string::npos) << s;
+    std::string val;
+    ASSERT_TRUE(db->Get(ropts, "city", &val).ok());
+    EXPECT_EQ(val, "Rome");
+    ASSERT_TRUE(db->CompactDown().ok());
+    ASSERT_TRUE(db->Get(ropts, "city", &val).ok());
+    EXPECT_EQ(val, "Rome");
+}

@@ -5,6 +5,7 @@
 #include "../util/coding.h"
 #include "../util/json_builder.h"
 #include <algorithm>
+#include <deque>
 #include <filesystem>
 
 namespace lakestore {
@@ -254,22 +255,194 @@ void DBImpl::DebugJSON(std::string* out, size_t max_entries) {
     out->append("]}");
 }
 
-// Replays the read path for one key and reports what each layer answered.
-void DBImpl::DebugGetJSON(const Slice& key, std::string* out) {
-    ReadView view = AcquireView();
-    LookupKey lkey(key, view.sequence);
-    std::string encoded = lkey.internal_key().Encode();
+namespace {
+
+constexpr size_t kMaxVersions = 5;
+constexpr size_t kNeighbors = 3;
+
+Slice Preview(const std::string& v) {
+    return Slice(v.data(), std::min(v.size(), kMaxValuePreview));
+}
+
+void AppendVersion(std::string* out, SequenceNumber seq, ValueType type, const std::string& value) {
+    json::KV(out, "seq", seq);
+    out->append(",\"type\":\"");
+    out->append(type == kTypeValue ? "PUT" : "DEL");
+    out->append("\",");
+    json::KVStr(out, "value", Preview(value));
+}
+
+// The entries around key, leaving out other reserved keys and all but the
+// newest kNeighbors versions of each.
+void AppendMemTableAround(std::string* out, const MemTable* mem, const Slice& key, uint64_t log,
+                          size_t limit) {
+    struct Row {
+        std::string key;
+        KeyVersion version;
+    };
+    std::deque<Row> rows;
+    size_t before = 0, after = 0, versions = 0;
+    std::string last;
+    std::unique_ptr<Iterator> it(mem->NewIterator());
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+        Slice user_key = ExtractUserKey(it->key());
+        if (user_key.size > 0 && user_key.data[0] == '\0') continue;
+        versions = Slice(last) == user_key ? versions + 1 : 1;
+        last = user_key.ToString();
+        int order = user_key.compare(key);
+        if (versions > kNeighbors || (order > 0 && after >= kNeighbors)) {
+            (order < 0 ? before : after)++;
+            continue;
+        }
+        uint64_t tag = ExtractTag(it->key());
+        rows.push_back({last, {tag >> 8, static_cast<ValueType>(tag & 0xff), it->value().ToString()}});
+        if (order > 0) after++;
+        if (order < 0 && rows.size() > kNeighbors) {
+            rows.pop_front();
+            before++;
+        }
+    }
+
+    size_t shown_after = 0;
+    out->append("{");
+    json::KV(out, "log", log);
+    out->append(",");
+    json::KV(out, "entries", mem->NumEntries());
+    out->append(",");
+    json::KV(out, "bytes", mem->ApproximateMemoryUsage());
+    out->append(",");
+    json::KV(out, "limit", limit);
+    out->append(",\"rows\":[");
+    for (size_t i = 0; i < rows.size(); i++) {
+        if (Slice(rows[i].key).compare(key) > 0) shown_after++;
+        if (i > 0) out->append(",");
+        out->append("{");
+        json::KVStr(out, "key", Slice(rows[i].key));
+        out->append(",");
+        AppendVersion(out, rows[i].version.seq, rows[i].version.type, rows[i].version.value);
+        out->append("}");
+    }
+    out->append("],");
+    json::KV(out, "before", before);
+    out->append(",");
+    json::KV(out, "after", after - shown_after);
+    out->append("}");
+}
+
+} // namespace
+
+void DBImpl::DebugKeyJSON(const Slice& key, std::string* out) {
+    ReadView view;
+    uint64_t log_num, imm_log_num;
+    std::deque<LogRecord> records;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        view = {mem_, imm_, current_version_, last_sequence_};
+        log_num = log_file_number_;
+        imm_log_num = imm_log_file_number_;
+        records = recent_log_;
+    }
 
     out->assign("{");
     json::KVStr(out, "key", key);
+    out->append(",\"wal\":{");
+    json::KV(out, "file", log_num);
+    std::error_code ec;
+    auto size = std::filesystem::file_size(dbname_ + "/" + std::to_string(log_num) + ".log", ec);
     out->append(",");
-    json::KV(out, "snapshot_seq", view.sequence);
+    json::KV(out, "bytes", ec ? 0 : size);
+    out->append(",\"records\":[");
+    for (size_t i = 0; i < records.size(); i++) {
+        const LogRecord& r = records[i];
+        if (i > 0) out->append(",");
+        out->append("{");
+        json::KV(out, "count", r.count);
+        out->append(",");
+        json::KV(out, "bytes", r.bytes);
+        out->append(",");
+        json::KVStr(out, "key", Slice(r.key));
+        out->append(",");
+        AppendVersion(out, r.seq, r.type, r.value);
+        out->append("}");
+    }
+    out->append("]},\"memtable\":");
+    AppendMemTableAround(out, view.mem.get(), key, log_num, options_.write_buffer_size);
+    out->append(",\"frozen\":");
+    if (view.imm) {
+        AppendMemTableAround(out, view.imm.get(), key, imm_log_num, options_.write_buffer_size);
+    } else {
+        out->append("null");
+    }
+    out->append(",\"cache\":{");
+    json::KV(out, "bytes", block_cache_ ? block_cache_->TotalCharge() : 0);
+    out->append(",");
+    json::KV(out, "limit", block_cache_ ? block_cache_->Capacity() : 0);
+
+    out->append("},\"levels\":[");
+    uint64_t max_bytes = options_.max_bytes_for_level_base;
+    for (int level = 0; level < kNumLevels; level++) {
+        if (level > 0) out->append(",");
+        out->append("{");
+        json::KV(out, "level", level);
+        out->append(",");
+        json::KV(out, "bytes", view.version->LevelSize(level));
+        out->append(",");
+        if (level == 0) {
+            json::KV(out, "max_files", options_.l0_compaction_trigger);
+        } else {
+            json::KV(out, "max_bytes", max_bytes);
+            max_bytes *= 10;
+        }
+        out->append(",\"files\":[");
+        bool first = true;
+        for (const FileMetaData& f : view.version->Files(level)) {
+            if (!first) out->append(",");
+            first = false;
+            bool covers = key.compare(Slice(f.smallest.user_key)) >= 0 &&
+                          key.compare(Slice(f.largest.user_key)) <= 0;
+            out->append("{");
+            json::KV(out, "number", f.number);
+            out->append(",");
+            json::KV(out, "bytes", f.file_size);
+            out->append(",");
+            json::KVStr(out, "smallest", Slice(f.smallest.user_key));
+            out->append(",");
+            json::KVStr(out, "largest", Slice(f.largest.user_key));
+            out->append(",");
+            json::KVBool(out, "covers", covers);
+            out->append(",\"versions\":[");
+            TableProbe probe;
+            std::shared_ptr<SSTableReader> reader;
+            if (covers && table_cache_->GetReader(f.number, &reader).ok() &&
+                reader->Probe(key, nullptr, kMaxVersions, &probe).ok()) {
+                for (size_t i = 0; i < probe.versions.size(); i++) {
+                    const KeyVersion& v = probe.versions[i];
+                    if (i > 0) out->append(",");
+                    out->append("{");
+                    AppendVersion(out, v.seq, v.type, v.value);
+                    out->append("}");
+                }
+            }
+            out->append("]}");
+        }
+        out->append("]}");
+    }
+    out->append("]}");
+}
+
+// Replays the read path for one key and reports what each layer answers.
+void DBImpl::DebugGetJSON(const Slice& key, std::string* out) {
+    ReadView view = AcquireView();
+    LookupKey lkey(key, view.sequence);
+
+    out->assign("{");
+    json::KVStr(out, "key", key);
     out->append(",\"steps\":[");
 
     bool first = true;
     bool done = false;
     std::string outcome = "not_found";
-    auto step = [&](const std::string& where, uint64_t file, const char* result) {
+    auto open_step = [&](const std::string& where, uint64_t file, const char* result) {
         if (!first) out->append(",");
         first = false;
         out->append("{");
@@ -278,52 +451,77 @@ void DBImpl::DebugGetJSON(const Slice& key, std::string* out) {
         json::KV(out, "file", file);
         out->append(",\"result\":\"");
         out->append(result);
-        out->append("\"}");
+        out->append("\"");
+    };
+    auto found = [&](SequenceNumber seq, ValueType type, const std::string& value) {
+        done = true;
+        outcome = type == kTypeValue ? "found" : "deleted";
+        out->append(",");
+        AppendVersion(out, seq, type, value);
     };
 
-    std::string value;
     auto probe_mem = [&](const char* where, const MemTable* mem) {
-        Status s;
-        if (!mem->Get(lkey, &value, &s)) {
-            step(where, 0, "miss");
-            return;
+        std::unique_ptr<Iterator> it(mem->NewIterator());
+        std::string target = lkey.internal_key().Encode();
+        it->Seek(Slice(target));
+        if (!it->Valid() || ExtractUserKey(it->key()) != key) {
+            open_step(where, 0, "miss");
+        } else {
+            uint64_t tag = ExtractTag(it->key());
+            ValueType type = static_cast<ValueType>(tag & 0xff);
+            open_step(where, 0, type == kTypeValue ? "hit" : "tombstone");
+            found(tag >> 8, type, it->value().ToString());
         }
-        done = true;
-        outcome = s.ok() ? "found" : "deleted";
-        step(where, 0, s.ok() ? "hit" : "tombstone");
+        out->append("}");
     };
     probe_mem("memtable", view.mem.get());
     if (!done && view.imm) probe_mem("immutable", view.imm.get());
 
     auto probe_file = [&](int level, const FileMetaData& f) {
         std::string where = "L" + std::to_string(level);
+        auto range = [&]() {
+            out->append(",");
+            json::KVStr(out, "smallest", Slice(f.smallest.user_key));
+            out->append(",");
+            json::KVStr(out, "largest", Slice(f.largest.user_key));
+        };
         if (key.compare(Slice(f.smallest.user_key)) < 0 ||
             key.compare(Slice(f.largest.user_key)) > 0) {
-            step(where, f.number, "out_of_range");
+            open_step(where, f.number, "out_of_range");
+            range();
+            out->append("}");
             return;
         }
+
         std::shared_ptr<SSTableReader> reader;
+        TableProbe probe;
         Status s = table_cache_->GetReader(f.number, &reader);
-        if (s.ok() && !reader->MayContain(key)) {
-            step(where, f.number, "bloom_skip");
-            return;
-        }
-        TableLookup result = TableLookup::kAbsent;
-        ReadOptions opts;
-        opts.fill_cache = false;
-        if (s.ok()) s = reader->Get(opts, Slice(encoded), &value, &result);
+        if (s.ok()) s = reader->Probe(key, block_cache_.get(), 1, &probe);
         if (!s.ok()) {
+            open_step(where, f.number, "error");
             done = true;
             outcome = "error";
-            step(where, f.number, "error");
-        } else if (result == TableLookup::kAbsent) {
-            step(where, f.number, "bloom_false_positive");
+        } else if (!probe.bloom_maybe) {
+            open_step(where, f.number, "bloom_skip");
+        } else if (probe.versions.empty()) {
+            open_step(where, f.number, "bloom_false_positive");
         } else {
-            done = true;
-            bool found = result == TableLookup::kFound;
-            outcome = found ? "found" : "deleted";
-            step(where, f.number, found ? "hit" : "tombstone");
+            const KeyVersion& v = probe.versions[0];
+            open_step(where, f.number, v.type == kTypeValue ? "hit" : "tombstone");
+            found(v.seq, v.type, v.value);
         }
+        range();
+        out->append(",");
+        json::KV(out, "block", probe.block);
+        out->append(",");
+        json::KV(out, "block_count", probe.block_count);
+        out->append(",");
+        json::KV(out, "block_size", probe.block_size);
+        out->append(",");
+        json::KV(out, "block_entries", probe.block_entries);
+        out->append(",");
+        json::KVBool(out, "cached", probe.cached);
+        out->append("}");
     };
     const auto& l0 = view.version->Files(0);
     for (auto it = l0.rbegin(); it != l0.rend() && !done; ++it) probe_file(0, *it);
@@ -332,18 +530,13 @@ void DBImpl::DebugGetJSON(const Slice& key, std::string* out) {
         if (f != nullptr) {
             probe_file(level, *f);
         } else if (!view.version->Files(level).empty()) {
-            step("L" + std::to_string(level), 0, "no_file_covers_key");
+            open_step("L" + std::to_string(level), 0, "no_file_covers_key");
+            out->append("}");
         }
     }
 
     out->append("],");
     json::KVStr(out, "outcome", Slice(outcome));
-    if (outcome == "found") {
-        out->append(",");
-        json::KV(out, "value_len", value.size());
-        out->append(",");
-        json::KVStr(out, "value", Slice(value.data(), std::min(value.size(), kMaxValuePreview)));
-    }
     out->append("}");
 }
 

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <string>
 #include <memory>
+#include <vector>
 
 namespace lakestore {
 
@@ -35,6 +36,24 @@ enum class TableLookup {
     kAbsent   // no visible version in this table; keep searching
 };
 
+// One stored version of a key, as shown by the inspector.
+struct KeyVersion {
+    SequenceNumber seq;
+    ValueType type;
+    std::string value;
+};
+
+// What a lookup finds at each stage inside one table.
+struct TableProbe {
+    bool bloom_maybe = true;
+    size_t block = 0; // 1-based, 0 if no block can hold the key
+    size_t block_count = 0;
+    uint64_t block_size = 0;
+    size_t block_entries = 0;
+    bool cached = false;
+    std::vector<KeyVersion> versions; // newest first
+};
+
 class SSTableReader {
 public:
     static Status Open(const std::string& filename, uint64_t file_number,
@@ -58,6 +77,10 @@ public:
     // bloom filter statistics) plus up to max_entries decoded entries.
     // Bypasses the block cache entirely.
     Status DebugJSON(std::string* out, size_t max_entries) const;
+
+    // Looks user_key up without touching the cache, noting every stage.
+    Status Probe(const Slice& user_key, const LRUCache* cache, size_t max_versions,
+                 TableProbe* probe) const;
 
 private:
     friend class TableIterator;

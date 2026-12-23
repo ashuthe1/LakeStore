@@ -213,7 +213,9 @@ Honest limitation: the snapshot is one blob in memory on both ends.
   have a `history`, observe Raft events, and tell the engine to count
   (`Options::tracking`). In a normal run those hooks are nil checks. Notable
   events go to a timeline. Per-entry progress goes to a ring buffer on each node,
-  and the UI puts the path of a single request together from all of them. Faults
+  and the UI puts the path of a single request together from all of them, with
+  what the engine says about every place the key is stored (`DebugKeyJSON`) or
+  looked for (`DebugGetJSON`). Faults
   are injected in the transport (`faults`), below Raft, so Raft can't tell them
   from a real partition. Requests from other origins are refused, since any
   website could otherwise reach a server on localhost.

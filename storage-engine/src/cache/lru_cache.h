@@ -37,6 +37,7 @@ public:
 
     std::shared_ptr<Block> Lookup(const CacheKey& key);
     void Insert(const CacheKey& key, std::shared_ptr<Block> block, size_t charge);
+    bool Contains(const CacheKey& key) const;
     size_t TotalCharge() const;
 
 private:
@@ -76,6 +77,9 @@ public:
     std::shared_ptr<Block> Lookup(uint64_t file_number, uint64_t offset);
     void Insert(uint64_t file_number, uint64_t offset, std::shared_ptr<Block> block, size_t charge);
     
+    // Doesn't count as a use of the block.
+    bool Contains(uint64_t file_number, uint64_t offset) const;
+
     size_t TotalCharge() const;
     size_t Capacity() const { return capacity_; }
 

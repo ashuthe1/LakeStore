@@ -9,80 +9,72 @@
 </head>
 <body>
 <header>
-  <h1>LakeStore Inspector</h1>
+  <h1>LakeStore <span>Inspector</span></h1>
   <p id="health" role="status"></p>
-  <button id="pause" aria-pressed="false">Pause</button>
+  <button id="pause" aria-pressed="false">Pause updates</button>
+  <button id="tour" class="primary">Play the tour</button>
 </header>
 
 <main>
-  <section>
-    <h2>How a request flows</h2>
-    <div class="forms">
-      <form id="op">
-        <label>Key <input name="key" value="hello" autocomplete="off" spellcheck="false"></label>
-        <label>Value <input name="value" value="world" autocomplete="off" spellcheck="false"></label>
-        <div class="buttons">
-          <button class="primary" name="op" value="put">Put</button>
-          <button name="op" value="get">Get</button>
-          <button name="op" value="del">Delete</button>
+  <div class="hero">
+    <div id="picture">
+      <div class="client" data-place="client">
+        <h2>Client</h2>
+        <form id="op">
+          <label>Key <input name="key" value="city" autocomplete="off" spellcheck="false"></label>
+          <label>Value <input name="value" value="Paris" autocomplete="off" spellcheck="false"></label>
+          <div class="buttons">
+            <button class="primary" name="op" value="put">Set</button>
+            <button name="op" value="get">Get</button>
+            <button name="op" value="del">Delete</button>
+          </div>
+        </form>
+        <p id="answer" aria-live="polite"></p>
+        <details class="menu" id="loadmenu">
+          <summary>Generate load</summary>
+          <form id="load">
+            <label>Number of writes <input name="n" type="number" min="1" max="200000" value="20000"></label>
+            <label>Bytes each <input name="size" type="number" min="1" max="4096" value="200"></label>
+            <label>Keys
+              <select name="keys">
+                <option value="0">all new</option>
+                <option value="1000">1,000, rewritten</option>
+                <option value="20000">20,000, rewritten</option>
+              </select>
+            </label>
+            <button class="primary" name="go">Start</button>
+          </form>
+        </details>
+      </div>
+    </div>
+    <aside id="story" aria-live="polite"></aside>
+  </div>
+
+  <div class="below">
+    <section>
+      <div class="head">
+        <h2>Activity</h2>
+        <div class="segments" role="group" aria-label="Filter events" id="filter">
+          <button data-filter="all" aria-pressed="true">All</button>
+          <button data-filter="raft" aria-pressed="false">Raft</button>
+          <button data-filter="engine" aria-pressed="false">Storage</button>
         </div>
-      </form>
-      <form id="load">
-        <label>Writes <input name="n" type="number" min="1" max="200000" value="20000"></label>
-        <label>Bytes each <input name="size" type="number" min="1" max="4096" value="200"></label>
-        <label>Keys
-          <select name="keys">
-            <option value="0">all new</option>
-            <option value="1000">1,000, rewritten</option>
-            <option value="20000">20,000, rewritten</option>
-          </select>
-        </label>
-        <div class="buttons"><button name="go">Generate load</button></div>
-      </form>
-    </div>
-    <div class="scroll"><div id="map"></div></div>
-    <div id="story" aria-live="polite"></div>
-  </section>
-
-  <section>
-    <div class="head">
-      <h2>Replicated log</h2>
-      <ul class="legend">
-        <li><i class="cell applied"></i>applied</li>
-        <li><i class="cell committed"></i>committed</li>
-        <li><i class="cell pending"></i>not committed</li>
-        <li><i class="cell compacted"></i>compacted</li>
-        <li><i class="cell missing"></i>missing</li>
-      </ul>
-    </div>
-    <p class="hint">The newest entries of every node, lined up by position. The number in a cell is the term of the leader that wrote it. Cut the leader's network during a load and its log splits from the others, until it is repaired.</p>
-    <div class="scroll"><div id="log"></div></div>
-  </section>
-
-  <section>
-    <div class="head">
-      <h2>What happened</h2>
-      <div class="filter" role="group" aria-label="Filter events">
-        <button data-filter="all" aria-pressed="true">All</button>
-        <button data-filter="raft" aria-pressed="false">Raft</button>
-        <button data-filter="engine" aria-pressed="false">Storage</button>
       </div>
-    </div>
-    <ol id="events"></ol>
-  </section>
-
-  <section>
-    <div class="head">
-      <h2>Inside <span id="inside"></span></h2>
-      <div class="filter" role="tablist" id="tabs">
-        <button role="tab" data-tab="storage" aria-selected="true">Storage</button>
-        <button role="tab" data-tab="raft" aria-selected="false">Raft log</button>
-        <button role="tab" data-tab="memtable" aria-selected="false">Memtable</button>
-        <button role="tab" data-tab="files" aria-selected="false">Files</button>
+      <ol id="events"></ol>
+    </section>
+    <section>
+      <div class="head">
+        <h2>Inside <span id="inside"></span></h2>
+        <div class="segments" role="tablist" id="tabs">
+          <button role="tab" data-tab="numbers" aria-selected="true">Numbers</button>
+          <button role="tab" data-tab="raft" aria-selected="false">Raft log</button>
+          <button role="tab" data-tab="memtable" aria-selected="false">Memtable</button>
+          <button role="tab" data-tab="files" aria-selected="false">Files</button>
+        </div>
       </div>
-    </div>
-    <div id="detail"></div>
-  </section>
+      <div id="detail"></div>
+    </section>
+  </div>
 </main>
 
 <dialog id="file">

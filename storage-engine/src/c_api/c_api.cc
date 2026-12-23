@@ -99,6 +99,16 @@ char* lakestore_flush(lakestore_t* db) {
     return nullptr;
 }
 
+char* lakestore_flush_memtable(lakestore_t* db) {
+    Status s = db->rep->FlushMemTable();
+    return s.ok() ? nullptr : CopyString(s.ToString());
+}
+
+char* lakestore_compact_down(lakestore_t* db) {
+    Status s = db->rep->CompactDown();
+    return s.ok() ? nullptr : CopyString(s.ToString());
+}
+
 // --- Point operations ---
 
 char* lakestore_put(lakestore_t* db, const char* key, size_t key_len,
@@ -231,6 +241,12 @@ char* lakestore_debug_json(lakestore_t* db, size_t max_entries) {
 char* lakestore_debug_get_json(lakestore_t* db, const char* key, size_t key_len) {
     std::string json;
     db->rep->DebugGetJSON(Slice(key, key_len), &json);
+    return CopyString(json);
+}
+
+char* lakestore_debug_key_json(lakestore_t* db, const char* key, size_t key_len) {
+    std::string json;
+    db->rep->DebugKeyJSON(Slice(key, key_len), &json);
     return CopyString(json);
 }
 

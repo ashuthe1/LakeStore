@@ -387,6 +387,34 @@ func TestInspectorTracesAndFaults(t *testing.T) {
 		t.Fatalf("get: HTTP %d %+v", code, get)
 	}
 
+	for _, action := range []string{"flush", "compact"} {
+		if code := post("/api/storage", `{"action":"`+action+`"}`, nil); code != 200 {
+			t.Fatalf("%s: HTTP %d", action, code)
+		}
+	}
+	if code := post("/api/storage", `{"action":"format"}`, nil); code != 400 {
+		t.Fatalf("unknown action: HTTP %d", code)
+	}
+	resp, err := http.Get(base + "/api/state?key=a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state struct {
+		Storage struct {
+			Levels []struct {
+				Files []struct{ Versions []struct{ Value string } }
+			}
+		}
+	}
+	err = json.NewDecoder(resp.Body).Decode(&state)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l1 := state.Storage.Levels[1].Files; len(l1) != 1 || len(l1[0].Versions) != 1 || l1[0].Versions[0].Value != "1" {
+		t.Fatalf("key isn't shown in L1 after flush and compaction: %+v", state.Storage.Levels)
+	}
+
 	if code := post("/api/fault", `{"isolated":true}`, nil); code != 200 {
 		t.Fatalf("fault: HTTP %d", code)
 	}
