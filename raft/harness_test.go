@@ -17,12 +17,12 @@ type cluster struct {
 	mu sync.Mutex
 	n  int
 
-	nodes     map[uint64]*Raft
-	storages  map[uint64]*MemoryStorage
-	applyChs  map[uint64]chan ApplyMsg
+	nodes       map[uint64]*Raft
+	storages    map[uint64]*MemoryStorage
+	applyChs    map[uint64]chan ApplyMsg
 	collectDone map[uint64]chan struct{}
-	connected map[uint64]bool
-	alive     map[uint64]bool
+	connected   map[uint64]bool
+	alive       map[uint64]bool
 
 	unreliable bool
 	longDelays bool
@@ -126,17 +126,18 @@ func (t *testTransport) InstallSnapshot(to uint64, args *InstallSnapshotArgs) (*
 // --- cluster lifecycle ---
 
 func newCluster(t *testing.T, n int, unreliable bool) *cluster {
+	t.Parallel()
 	c := &cluster{
-		t:         t,
-		n:         n,
-		nodes:     make(map[uint64]*Raft),
-		storages:  make(map[uint64]*MemoryStorage),
-		applyChs:  make(map[uint64]chan ApplyMsg),
+		t:           t,
+		n:           n,
+		nodes:       make(map[uint64]*Raft),
+		storages:    make(map[uint64]*MemoryStorage),
+		applyChs:    make(map[uint64]chan ApplyMsg),
 		collectDone: make(map[uint64]chan struct{}),
-		connected: make(map[uint64]bool),
-		alive:     make(map[uint64]bool),
-		committed: make(map[uint64]map[uint64]string),
-		unreliable: unreliable,
+		connected:   make(map[uint64]bool),
+		alive:       make(map[uint64]bool),
+		committed:   make(map[uint64]map[uint64]string),
+		unreliable:  unreliable,
 	}
 	for i := 1; i <= n; i++ {
 		id := uint64(i)

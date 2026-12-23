@@ -1,8 +1,9 @@
 #include "manifest.h"
 #include "../util/coding.h"
-#include <fcntl.h>
-#include <unistd.h>
+#include "../util/file_util.h"
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
 
 namespace lakestore {
@@ -76,31 +77,37 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
 
         switch (tag) {
             case kLogNumber:
-                if (GetVarint64(&input, &val)) log_number_ = val;
+                if (!GetVarint64(&input, &val)) return Status::Corruption("Manifest log number");
+                log_number_ = val;
                 break;
             case kNextFileNumber:
-                if (GetVarint64(&input, &val)) next_file_number_ = val;
+                if (!GetVarint64(&input, &val)) return Status::Corruption("Manifest next file");
+                next_file_number_ = val;
                 break;
             case kLastSequence:
-                if (GetVarint64(&input, &val)) last_sequence_ = val;
+                if (!GetVarint64(&input, &val)) return Status::Corruption("Manifest sequence");
+                last_sequence_ = val;
                 break;
             case kDeletedFile:
-                if (GetVarint32(&input, &level) && GetVarint64(&input, &num)) {
-                    deleted_files_.push_back({static_cast<int>(level), num});
+                if (!GetVarint32(&input, &level) || !GetVarint64(&input, &num) ||
+                    level >= kNumLevels) {
+                    return Status::Corruption("Manifest deleted file entry");
                 }
+                deleted_files_.push_back({static_cast<int>(level), num});
                 break;
             case kNewFile: {
                 FileMetaData f;
-                if (GetVarint32(&input, &level) && GetVarint64(&input, &num) && GetVarint64(&input, &size)) {
+                if (GetVarint32(&input, &level) && level < kNumLevels &&
+                    GetVarint64(&input, &num) && GetVarint64(&input, &size)) {
                     f.level = level;
                     f.number = num;
                     f.file_size = size;
 
-                    if (GetVarint32(&input, &len) && input.size >= len) {
+                    if (GetVarint32(&input, &len) && len >= 8 && input.size >= len) {
                         f.smallest = InternalKey::Decode(Slice(input.data, len));
                         input.data += len; input.size -= len;
 
-                        if (GetVarint32(&input, &len) && input.size >= len) {
+                        if (GetVarint32(&input, &len) && len >= 8 && input.size >= len) {
                             f.largest = InternalKey::Decode(Slice(input.data, len));
                             input.data += len; input.size -= len;
                             new_files_.push_back(f);
@@ -214,75 +221,75 @@ Status Manifest::SetCurrentFile(uint64_t manifest_number) {
     if (fd < 0) return Status::IOError("Failed to create CURRENT.tmp");
 
     std::string content = "MANIFEST-" + std::to_string(manifest_number) + "\n";
-    ::write(fd, content.data(), content.size());
-    ::fsync(fd);
+    Status s = WriteFully(fd, content.data(), content.size(), tmp_name);
+    if (s.ok() && ::fsync(fd) != 0) s = Status::IOError("Failed to fsync CURRENT.tmp");
     ::close(fd);
+    if (!s.ok()) return s;
 
-    std::string current_name = dbname_ + "/CURRENT";
-    if (::rename(tmp_name.c_str(), current_name.c_str()) != 0) {
+    if (::rename(tmp_name.c_str(), (dbname_ + "/CURRENT").c_str()) != 0) {
         return Status::IOError("Failed to rename CURRENT.tmp");
     }
-    return Status::OK();
+    return SyncDir(dbname_);
 }
 
 Status Manifest::LogAndApply(VersionEdit* edit, std::shared_ptr<const Version>* current) {
-    if (edit->log_number_) log_number_ = *edit->log_number_;
-    if (edit->last_sequence_) last_sequence_ = *edit->last_sequence_;
+    if (!edit->log_number_) edit->SetLogNumber(log_number_);
+    if (!edit->last_sequence_) edit->SetLastSequence(last_sequence_);
 
-    // Always persist the counters' high-water marks with every edit.
-    edit->SetNextFileNumber(next_file_number_);
-    edit->SetLastSequence(last_sequence_);
-    edit->SetLogNumber(log_number_);
+    auto next = std::make_shared<Version>(**current);
+    next->Apply(*edit);
 
-    // Create the MANIFEST lazily. A brand-new manifest starts with a
-    // snapshot of the current version so it is self-contained.
+    Status s;
+    std::string record;
     if (!manifest_log_) {
-        manifest_file_number_ = next_file_number_++;
-        edit->SetNextFileNumber(next_file_number_);
-        std::string manifest_name = dbname_ + "/MANIFEST-" + std::to_string(manifest_file_number_);
-        manifest_log_ = std::make_unique<WAL>(manifest_name, manifest_file_number_);
-
+        // A new manifest opens with the complete resulting state in a single
+        // record, and only becomes CURRENT once that record is durable.
+        uint64_t number = next_file_number_++;
         VersionEdit snapshot;
         for (int level = 0; level < kNumLevels; level++) {
-            for (const auto& f : (*current)->Files(level)) {
-                snapshot.AddFile(f.level, f.number, f.file_size, f.smallest, f.largest);
+            for (const auto& f : next->Files(level)) {
+                snapshot.AddFile(level, f.number, f.file_size, f.smallest, f.largest);
             }
         }
         snapshot.SetNextFileNumber(next_file_number_);
-        snapshot.SetLastSequence(last_sequence_);
-        snapshot.SetLogNumber(log_number_);
+        snapshot.SetLastSequence(*edit->last_sequence_);
+        snapshot.SetLogNumber(*edit->log_number_);
+        snapshot.EncodeTo(&record);
 
-        std::string snap_record;
-        snapshot.EncodeTo(&snap_record);
-        Status s = manifest_log_->AppendRecord(Slice(snap_record));
+        auto log = std::make_unique<WAL>(
+            dbname_ + "/MANIFEST-" + std::to_string(number), number);
+        s = log->AppendRecord(Slice(record));
+        if (s.ok()) s = log->Sync();
+        if (s.ok()) s = SetCurrentFile(number);
         if (!s.ok()) return s;
-
-        s = SetCurrentFile(manifest_file_number_);
+        manifest_log_ = std::move(log);
+        manifest_file_number_ = number;
+    } else {
+        edit->SetNextFileNumber(next_file_number_);
+        edit->EncodeTo(&record);
+        // Tables named by this edit must be findable before it is durable.
+        s = SyncDir(dbname_);
+        if (s.ok()) s = manifest_log_->AppendRecord(Slice(record));
+        if (s.ok()) s = manifest_log_->Sync();
         if (!s.ok()) return s;
     }
 
-    // 1. Serialize and append the edit, then fsync — the edit must be
-    // durable before the files it references become part of the state.
-    std::string record;
-    edit->EncodeTo(&record);
-
-    Status s = manifest_log_->AppendRecord(Slice(record));
-    if (!s.ok()) return s;
-    s = manifest_log_->Sync();
-    if (!s.ok()) return s;
-
-    // 2. Publish a new immutable Version (copy-on-write).
-    auto next = std::make_shared<Version>(**current);
-    next->Apply(*edit);
+    log_number_ = *edit->log_number_;
+    last_sequence_ = *edit->last_sequence_;
     *current = std::move(next);
-
     return Status::OK();
 }
 
 Status Manifest::Open(Version* base) {
-    // 1. Read CURRENT to find the active manifest. Absence = fresh DB.
     std::ifstream current_file(dbname_ + "/CURRENT");
     if (!current_file.is_open()) {
+        for (const auto& entry : std::filesystem::directory_iterator(dbname_)) {
+            uint64_t num;
+            if (entry.path().extension() == ".ldb" &&
+                ParseFileNumber(entry.path().stem().string(), &num)) {
+                return Status::Corruption(dbname_ + " has tables but no CURRENT file");
+            }
+        }
         return Status::OK();
     }
     std::string manifest_name;
@@ -292,23 +299,23 @@ Status Manifest::Open(Version* base) {
         return Status::Corruption("CURRENT does not name a manifest: " + manifest_name);
     }
 
-    // 2. Replay every VersionEdit in the manifest into *base.
-    WAL reader(dbname_ + "/" + manifest_name, 0);
-    Status s = reader.Recover([&](const Slice& record) {
+    size_t records = 0;
+    Status s = WAL::ReadAll(dbname_ + "/" + manifest_name, [&](const Slice& record) {
         VersionEdit edit;
         Status ds = edit.DecodeFrom(record);
         if (!ds.ok()) return ds;
 
+        records++;
         base->Apply(edit);
         if (edit.log_number_) log_number_ = *edit.log_number_;
         if (edit.next_file_number_) next_file_number_ = *edit.next_file_number_;
         if (edit.last_sequence_) last_sequence_ = *edit.last_sequence_;
         return Status::OK();
     });
-
-    // NOTE: manifest_log_ stays null. The first LogAndApply after recovery
-    // creates a fresh MANIFEST containing a full snapshot, and CURRENT is
-    // switched atomically. The old manifest is removed as an obsolete file.
+    if (s.ok() && records == 0) {
+        return Status::Corruption(manifest_name + " is missing or unreadable");
+    }
+    // manifest_log_ stays null: the next LogAndApply starts a fresh manifest.
     return s;
 }
 

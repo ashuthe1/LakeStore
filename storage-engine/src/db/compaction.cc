@@ -6,18 +6,21 @@ namespace lakestore {
 Compaction::Compaction(const Options& options, int level, const Version* version)
     : options_(options), level_(level), input_version_(version) {}
 
-bool Compaction::PickInputs() {
+bool Compaction::PickInputs(const std::string& cursor) {
     const auto& level_files = input_version_->Files(level_);
     if (level_files.empty()) return false;
 
     if (level_ == 0) {
-        // L0 files overlap each other, so take them ALL — merging a subset
-        // could surface an older version of a key above a newer one.
         inputs_[0] = level_files;
     } else {
-        // Compact the whole level for simplicity. Levels are kept small by
-        // the size thresholds, and this avoids tracking a compaction cursor.
-        inputs_[0] = level_files;
+        const FileMetaData* pick = &level_files[0];
+        for (const auto& f : level_files) {
+            if (f.largest.user_key > cursor) {
+                pick = &f;
+                break;
+            }
+        }
+        inputs_[0] = {*pick};
     }
 
     // Compute the combined user-key range of the inputs.

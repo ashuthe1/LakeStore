@@ -1,0 +1,389 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ashuthe1/LakeStore/api/pb"
+	"github.com/ashuthe1/LakeStore/client"
+	"github.com/ashuthe1/LakeStore/engine"
+)
+
+func getReq(key string) *pb.GetRequest { return &pb.GetRequest{Key: []byte(key)} }
+
+func startSingle(t *testing.T, dir string, threshold uint64) *Node {
+	t.Helper()
+	addrs := freePorts(t, 2)
+	node, err := NewNode(Config{
+		ID: 1, ListenAddr: addrs[0], DebugAddr: addrs[1],
+		Peers: map[uint64]string{1: addrs[0]}, DataDir: dir,
+		SnapshotThreshold: threshold,
+		EngineOptions:     &engine.Options{WriteBufferSize: 1 << 20},
+		Logger:            log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); !node.IsLeader(); {
+		if time.Now().After(deadline) {
+			t.Fatal("no leader")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return node
+}
+
+// Losing engine state below the raft snapshot (power loss, or a crash halfway
+// through installing one) must be repaired from the snapshot on boot.
+func TestEngineBehindSnapshotIsRestoredOnBoot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	node := startSingle(t, dir, 50)
+	cl := client.New([]string{node.Addr()})
+	ctx := context.Background()
+	for i := 0; i < 200; i++ {
+		if err := cl.Put(ctx, []byte(fmt.Sprintf("k%03d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cl.Close()
+	node.Close()
+	if err := os.RemoveAll(filepath.Join(dir, "engine")); err != nil {
+		t.Fatal(err)
+	}
+
+	node = startSingle(t, dir, 50)
+	defer node.Close()
+	cl = client.New([]string{node.Addr()})
+	defer cl.Close()
+	missing := 0
+	for i := 0; i < 200; i++ {
+		if _, err := cl.Get(ctx, []byte(fmt.Sprintf("k%03d", i))); err != nil {
+			missing++
+		}
+	}
+	if missing > 0 {
+		t.Fatalf("%d of 200 committed keys are gone after restart", missing)
+	}
+}
+
+func TestSingleNodeProposalsNeverHang(t *testing.T) {
+	t.Parallel()
+	node := startSingle(t, t.TempDir(), 8192)
+	defer node.Close()
+	for i := 0; i < 5000; i++ {
+		start := time.Now()
+		err := node.propose(Command{Op: OpPut, Key: []byte("k"), Value: []byte("v")})
+		if err != nil || time.Since(start) > 2*time.Second {
+			t.Fatalf("proposal %d: err=%v after %v", i, err, time.Since(start))
+		}
+	}
+}
+
+func TestScanLargerThanDefaultMessageSize(t *testing.T) {
+	t.Parallel()
+	node := startSingle(t, t.TempDir(), 8192)
+	defer node.Close()
+	cl := client.New([]string{node.Addr()})
+	defer cl.Close()
+	ctx := context.Background()
+	val := bytes.Repeat([]byte("v"), 100<<10)
+	for i := 0; i < 80; i++ {
+		if err := cl.Put(ctx, []byte(fmt.Sprintf("big%03d", i)), val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pairs, err := cl.Scan(ctx, []byte("big"), 100)
+	if err != nil || len(pairs) != 80 {
+		t.Fatalf("scan returned %d pairs, err %v", len(pairs), err)
+	}
+}
+
+func TestReservedKeysAreRejectedEverywhere(t *testing.T) {
+	t.Parallel()
+	node := startSingle(t, t.TempDir(), 8192)
+	defer node.Close()
+	cl := client.New([]string{node.Addr()})
+	defer cl.Close()
+	if err := cl.Delete(context.Background(), appliedKey); err == nil {
+		t.Error("gRPC delete of the applied-index marker was accepted")
+	}
+	resp, err := http.Post("http://"+node.DebugAddr()+"/api/op", "application/json",
+		strings.NewReader(`{"op":"put","key":"\u0000lakestore:applied_index","value":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == 200 {
+		t.Error("inspector write to a reserved key was accepted")
+	}
+}
+
+func TestInspectorRejectsForeignOrigins(t *testing.T) {
+	t.Parallel()
+	node := startSingle(t, t.TempDir(), 8192)
+	defer node.Close()
+	req, _ := http.NewRequest("POST", "http://"+node.DebugAddr()+"/api/op",
+		strings.NewReader(`{"op":"put","key":"pwned","value":"x"}`))
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("a random website could write to the cluster: HTTP %d", resp.StatusCode)
+	}
+}
+
+func TestIsolatedLeaderServesNoStaleReads(t *testing.T) {
+	c := startCluster(t, 3)
+	old := c.waitForLeader()
+	ctx := context.Background()
+	cl := client.New(c.addrs())
+	defer cl.Close()
+	if err := cl.Put(ctx, []byte("k"), []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+
+	c.nodes[old].faults.isolated.Store(true)
+	var others []string
+	for id, addr := range c.peers {
+		if id != old {
+			others = append(others, addr)
+		}
+	}
+	majority := client.New(others)
+	defer majority.Close()
+	written := make(chan error, 1)
+	go func() { written <- majority.Put(ctx, []byte("k"), []byte("new")) }()
+
+	kv := &kvService{node: c.nodes[old]}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := kv.Get(ctx, getReq("k")); err == nil {
+		t.Fatalf("isolated old leader answered a consistent read with %q", resp.Value)
+	}
+
+	c.nodes[old].faults.isolated.Store(false)
+	if v, err := cl.Get(ctx, []byte("k")); err != nil || string(v) != "new" {
+		t.Fatalf("after healing: %q, %v", v, err)
+	}
+}
+
+// One writer counts up while leaders keep getting cut off. A read must never
+// return less than what was acknowledged before it started.
+func TestReadsStayLinearizableThroughPartitions(t *testing.T) {
+	c := startCluster(t, 3)
+	c.waitForLeader()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	key := []byte("counter")
+
+	var acked atomic.Int64
+	var reads atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cl := client.New(c.addrs())
+		defer cl.Close()
+		for i := int64(1); ctx.Err() == nil; i++ {
+			if cl.Put(ctx, key, []byte(fmt.Sprint(i))) == nil {
+				acked.Store(i)
+			}
+		}
+	}()
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cl := client.New(c.addrs())
+			defer cl.Close()
+			for ctx.Err() == nil {
+				floor := acked.Load()
+				v, err := cl.Get(ctx, key)
+				if err != nil {
+					continue
+				}
+				var got int64
+				fmt.Sscan(string(v), &got)
+				if got < floor {
+					t.Errorf("stale read: got %d after %d was acknowledged", got, floor)
+					return
+				}
+				reads.Add(1)
+			}
+		}()
+	}
+
+	for round := 0; round < 4; round++ {
+		time.Sleep(400 * time.Millisecond)
+		leader := c.waitForLeader()
+		c.nodes[leader].faults.isolated.Store(true)
+		time.Sleep(1500 * time.Millisecond)
+		c.nodes[leader].faults.isolated.Store(false)
+	}
+	time.Sleep(500 * time.Millisecond)
+	stop()
+	wg.Wait()
+	if acked.Load() < 20 || reads.Load() < 20 {
+		t.Fatalf("too little progress to mean anything: %d writes, %d reads", acked.Load(), reads.Load())
+	}
+}
+
+func TestLargeSnapshotInstallsWhileReadsContinue(t *testing.T) {
+	c := startClusterOpts(t, 3, 64)
+	leader := c.waitForLeader()
+	follower := leader%3 + 1
+	node := c.nodes[follower]
+	node.faults.isolated.Store(true)
+
+	ctx := context.Background()
+	cl := client.New(c.addrs())
+	defer cl.Close()
+	val := bytes.Repeat([]byte("v"), 32<<10)
+	const keys = 300
+	for i := 0; i < keys; i++ {
+		if err := cl.Put(ctx, []byte(fmt.Sprintf("s%04d", i)), val); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, _, err := node.fsm.Get([]byte("s0001")); err != nil {
+					t.Errorf("read during restore: %v", err)
+					return
+				}
+				if _, _, err := node.fsm.Scan(nil, 50, maxScanBytes); err != nil {
+					t.Errorf("scan during restore: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	node.faults.isolated.Store(false)
+	want := c.nodes[leader].rf.CommitIndex()
+	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err := node.fsm.WaitApplied(waitCtx, want)
+	close(stop)
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("follower stuck at %d of %d", node.fsm.LastApplied(), want)
+	}
+	installed := false
+	for _, ev := range node.history.since(0) {
+		installed = installed || ev.Type == "snapshot_installed"
+	}
+	if !installed {
+		t.Fatal("follower caught up without a snapshot, so this tested nothing")
+	}
+	pairs, _, err := node.fsm.Scan([]byte("s"), keys+1, 1<<30)
+	if err != nil || len(pairs) != keys {
+		t.Fatalf("follower has %d of %d keys, err %v", len(pairs), keys, err)
+	}
+}
+
+func TestSecondCopyOfNodeIsRefused(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	node := startSingle(t, dir, 8192)
+	defer node.Close()
+	if err := node.propose(Command{Op: OpPut, Key: []byte("k"), Value: []byte("v")}); err != nil {
+		t.Fatal(err)
+	}
+	addr := freePorts(t, 1)[0]
+	second, err := NewNode(Config{ID: 1, ListenAddr: addr, Peers: map[uint64]string{1: addr},
+		DataDir: dir, Logger: log.New(io.Discard, "", 0)})
+	if err == nil {
+		second.Close()
+		t.Fatal("two nodes opened the same data directory")
+	}
+	if v, found, err := node.fsm.Get([]byte("k")); err != nil || !found || string(v) != "v" {
+		t.Fatalf("running node was damaged: %q %v %v", v, found, err)
+	}
+}
+
+func TestInspectorTracesAndFaults(t *testing.T) {
+	c := startCluster(t, 3)
+	leader := c.waitForLeader()
+	node := c.nodes[leader]
+	if err := node.startDebugServer("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	base := "http://" + node.DebugAddr()
+	post := func(path, body string, out any) int {
+		t.Helper()
+		resp, err := http.Post(base+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if out != nil {
+			if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return resp.StatusCode
+	}
+
+	var put struct{ Trace traceReport }
+	if code := post("/api/op", `{"op":"put","key":"a","value":"1"}`, &put); code != 200 {
+		t.Fatalf("put: HTTP %d", code)
+	}
+	at := map[string]int{}
+	acks := 0
+	for i, s := range put.Trace.Steps {
+		if s.Name == "acked" {
+			acks++
+			continue
+		}
+		at[s.Name] = i
+	}
+	if acks != 2 || !(at["received"] < at["appended"] && at["appended"] < at["commit"] && at["commit"] < at["applied"]) {
+		t.Fatalf("trace doesn't tell the story of the write: %+v", put.Trace.Steps)
+	}
+
+	var get struct {
+		Found bool
+		Path  struct{ Outcome string }
+	}
+	if code := post("/api/op", `{"op":"get","key":"a"}`, &get); code != 200 || !get.Found || get.Path.Outcome != "found" {
+		t.Fatalf("get: HTTP %d %+v", code, get)
+	}
+
+	if code := post("/api/fault", `{"isolated":true}`, nil); code != 200 {
+		t.Fatalf("fault: HTTP %d", code)
+	}
+	for deadline := time.Now().Add(5 * time.Second); node.IsLeader(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("isolated leader never stepped down")
+		}
+	}
+	post("/api/fault", `{}`, nil)
+}

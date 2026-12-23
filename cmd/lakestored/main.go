@@ -54,7 +54,8 @@ func main() {
 		dataDir       = flag.String("data-dir", "", "directory for engine + raft state")
 		peersFlag     = flag.String("peers", "", "cluster membership: id=addr,id=addr,...")
 		snapThreshold = flag.Uint64("snapshot-threshold", 8192, "raft entries between log compactions")
-		debugListen   = flag.String("debug-listen", "", "serve the read-only inspector UI on this address (e.g. 127.0.0.1:8101); empty = disabled")
+		debugListen   = flag.String("debug-listen", "", "serve the inspector UI on this address (e.g. 127.0.0.1:8101); it can write keys and inject faults, so keep it on localhost; empty = disabled")
+		debugPeers    = flag.String("debug-peers", "", "inspector addresses of all nodes: id=addr,id=addr,... (default: each peer's port + 1000)")
 		writeBuffer   = flag.Int("engine-write-buffer", 0, "engine memtable size in bytes before flushing to an SSTable (0 = engine default, 64MB); small values make flush/compaction easy to observe in the inspector")
 	)
 	flag.Parse()
@@ -71,6 +72,13 @@ func main() {
 		log.Fatalf("--peers must include this node's own id=%d", *id)
 	}
 
+	var debugPeerMap map[uint64]string
+	if *debugPeers != "" {
+		if debugPeerMap, err = parsePeers(*debugPeers); err != nil {
+			log.Fatalf("--debug-peers: %v", err)
+		}
+	}
+
 	logger := log.New(os.Stderr, fmt.Sprintf("[lakestored %d] ", *id), log.LstdFlags|log.Lmsgprefix)
 
 	var engineOpts *engine.Options
@@ -84,6 +92,7 @@ func main() {
 		Peers:             peers,
 		DataDir:           *dataDir,
 		DebugAddr:         *debugListen,
+		DebugPeers:        debugPeerMap,
 		SnapshotThreshold: *snapThreshold,
 		EngineOptions:     engineOpts,
 		Logger:            logger,
@@ -94,7 +103,13 @@ func main() {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-	logger.Printf("shutting down")
-	node.Close()
+	select {
+	case <-sig:
+		logger.Printf("shutting down")
+		node.Close()
+	case err := <-node.Failed():
+		logger.Printf("stopping: %v", err)
+		node.Close()
+		os.Exit(1)
+	}
 }

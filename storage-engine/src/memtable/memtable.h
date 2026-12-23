@@ -29,7 +29,7 @@ private:
 
 class MemTable {
 public:
-    MemTable() : memory_usage_(0) {}
+    MemTable() = default;
 
     // Add a new entry to the MemTable
     void Add(SequenceNumber seq, ValueType type, const Slice& key, const Slice& value);
@@ -45,13 +45,15 @@ public:
     size_t ApproximateMemoryUsage() const { return memory_usage_.load(std::memory_order_relaxed); }
     
     bool IsEmpty() const { return memory_usage_.load(std::memory_order_relaxed) == 0; }
+    size_t NumEntries() const { return num_entries_.load(std::memory_order_relaxed); }
     
     // Returns the unified Iterator interface. Ownership transferred to caller.
     Iterator* NewIterator() const;
 
 private:
     SkipList table_;
-    std::atomic<size_t> memory_usage_;
+    std::atomic<size_t> memory_usage_{0};
+    std::atomic<size_t> num_entries_{0};
 };
 
 // Adapter to make SkipList::Iterator conform to the unified Iterator interface

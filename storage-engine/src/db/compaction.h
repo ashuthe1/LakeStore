@@ -14,9 +14,10 @@ class Compaction {
 public:
     Compaction(const Options& options, int level, const Version* version);
 
-    // Selects the input files from the version. Returns false if the level
-    // has nothing to compact.
-    bool PickInputs();
+    // Takes every file of L0 (they overlap), or on deeper levels the first
+    // file past `cursor`, wrapping around so the whole level gets its turn.
+    // Returns false if the level is empty.
+    bool PickInputs(const std::string& cursor);
 
     int level() const { return level_; }
     const std::vector<FileMetaData>& inputs(int i) const { return inputs_[i]; }

@@ -4,10 +4,26 @@
 #include "merging_iterator.h"
 #include "../sstable/sstable_writer.h"
 #include "../util/coding.h"
+#include "../util/file_util.h"
+#include "../util/json_builder.h"
+#include <sys/file.h>
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 
 namespace lakestore {
+
+namespace {
+
+constexpr size_t kMaxGroupBytes = 1 << 20;
+constexpr size_t kMaxEvents = 200;
+
+int64_t NowMillis() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+} // namespace
 
 DBImpl::DBImpl(const Options& options, const std::string& dbpath)
     : options_(options), dbname_(dbpath) {
@@ -21,13 +37,23 @@ DBImpl::DBImpl(const Options& options, const std::string& dbpath)
 
 DBImpl::~DBImpl() {
     {
-        std::unique_lock<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         shutting_down_ = true;
         bg_work_cv_.notify_all();
     }
-    if (bg_thread_.joinable()) {
-        bg_thread_.join();
+    if (bg_thread_.joinable()) bg_thread_.join();
+    wal_.reset();
+    if (lock_fd_ >= 0) ::close(lock_fd_);
+}
+
+Status DBImpl::LockDirectory() {
+    std::string name = dbname_ + "/LOCK";
+    lock_fd_ = ::open(name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd_ < 0) return Status::IOError("open " + name + ": " + std::strerror(errno));
+    if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+        return Status::IOError(dbname_ + " is already open in another process");
     }
+    return Status::OK();
 }
 
 // --- Batch record framing ---
@@ -56,179 +82,227 @@ Status DBImpl::Open(const Options& options, const std::string& dbpath, DBImpl** 
     std::filesystem::create_directories(dbpath, ec);
     if (ec) return Status::IOError("Cannot create db directory: " + dbpath);
 
-    DBImpl* impl = new DBImpl(options, dbpath);
+    std::unique_ptr<DBImpl> impl(new DBImpl(options, dbpath));
+    Status s = impl->LockDirectory();
+    if (!s.ok()) return s;
 
     {
         std::unique_lock<std::mutex> lock(impl->mutex_);
 
-        // 1. Read the MANIFEST: rebuilds the Version (which SSTables live at
-        // which level) plus the file-number / sequence / log-number counters.
         auto base = std::make_shared<Version>();
-        Status s = impl->manifest_->Open(base.get());
-        if (!s.ok()) {
-            lock.unlock();
-            delete impl;
-            return s;
-        }
+        s = impl->manifest_->Open(base.get());
+        if (!s.ok()) return s;
         impl->current_version_ = base;
-        impl->last_sequence_.store(impl->manifest_->LastSequence());
+        impl->last_sequence_ = impl->manifest_->LastSequence();
 
-        // 2. Allocate the active MemTable, then replay live WAL files into it.
         impl->mem_ = std::make_shared<MemTable>();
         s = impl->Recover();
+        if (!s.ok()) return s;
 
-        // 3. Setup the active WAL for new incoming writes.
-        if (s.ok()) {
-            impl->log_file_number_ = impl->manifest_->NextFileNumber();
-            std::string wal_name = impl->dbname_ + "/" + std::to_string(impl->log_file_number_) + ".log";
-            impl->wal_ = std::make_unique<WAL>(wal_name, impl->log_file_number_);
-        }
+        impl->log_file_number_ = impl->manifest_->NextFileNumber();
+        impl->wal_ = std::make_unique<WAL>(
+            impl->dbname_ + "/" + std::to_string(impl->log_file_number_) + ".log",
+            impl->log_file_number_);
+        if (!impl->wal_->IsOpen()) return Status::IOError("Cannot create WAL in " + dbpath);
 
-        // 4. If recovery replayed anything, flush it to an L0 table so the
-        // old logs become obsolete, and record the new log number so a
-        // future recovery ignores them.
-        if (s.ok() && !impl->mem_->IsEmpty()) {
-            VersionEdit edit;
-            s = impl->WriteLevel0Table(impl->mem_.get(), &edit);
-            if (s.ok()) {
-                edit.SetLogNumber(impl->log_file_number_);
-                edit.SetLastSequence(impl->last_sequence_.load());
-                s = impl->manifest_->LogAndApply(&edit, &impl->current_version_);
-            }
-            if (s.ok()) {
-                impl->mem_ = std::make_shared<MemTable>();
-            }
-        } else if (s.ok()) {
-            // Nothing replayed; still persist the new log number so stale
-            // logs (already flushed in a previous run) are ignored.
-            VersionEdit edit;
-            edit.SetLogNumber(impl->log_file_number_);
-            edit.SetLastSequence(impl->last_sequence_.load());
-            s = impl->manifest_->LogAndApply(&edit, &impl->current_version_);
+        // Move whatever was replayed into a table so the old logs can go.
+        VersionEdit edit;
+        if (!impl->mem_->IsEmpty()) {
+            s = impl->WriteLevel0Table(impl->mem_.get(), impl->manifest_->NextFileNumber(), &edit);
+            if (!s.ok()) return s;
         }
-
-        if (!s.ok()) {
-            lock.unlock();
-            delete impl;
-            return s;
-        }
+        edit.SetLogNumber(impl->log_file_number_);
+        edit.SetLastSequence(impl->last_sequence_);
+        s = impl->InstallVersion(&edit);
+        if (!s.ok()) return s;
+        impl->mem_ = std::make_shared<MemTable>();
 
         impl->RemoveObsoleteFiles();
-
-        // 5. Start the background worker and kick off any pending compaction.
-        impl->bg_thread_ = std::thread([impl]() { impl->BackgroundThreadMain(); });
+        impl->bg_thread_ = std::thread(&DBImpl::BackgroundThreadMain, impl.get());
         impl->MaybeScheduleCompaction();
     }
 
-    *dbptr = impl;
+    *dbptr = impl.release();
     return Status::OK();
 }
 
 Status DBImpl::Recover() {
     std::vector<uint64_t> logs;
     for (const auto& entry : std::filesystem::directory_iterator(dbname_)) {
-        if (entry.path().extension() == ".log") {
-            uint64_t num = std::stoull(entry.path().stem().string());
-            // Logs below the manifest's log number were flushed already.
-            if (num >= manifest_->LogNumber()) {
-                logs.push_back(num);
-            }
+        std::string ext = entry.path().extension().string();
+        uint64_t num;
+        if ((ext != ".log" && ext != ".ldb") ||
+            !ParseFileNumber(entry.path().stem().string(), &num)) {
+            continue;
         }
+        // Rotation creates files the manifest hasn't heard of yet.
+        manifest_->MarkFileNumberUsed(num);
+        if (ext == ".log" && num >= manifest_->LogNumber()) logs.push_back(num);
     }
     std::sort(logs.begin(), logs.end());
 
-    SequenceNumber max_seq = last_sequence_.load();
+    SequenceNumber max_seq = last_sequence_;
+    uint64_t damaged_log = 0;
     for (uint64_t log_num : logs) {
-        WAL log(dbname_ + "/" + std::to_string(log_num) + ".log", log_num);
-        Status s = log.Recover([&](const Slice& record) {
-            SequenceNumber seq;
-            uint32_t count;
-            Slice payload;
-            if (!DecodeBatchRecord(record, &seq, &count, &payload)) {
-                return Status::Corruption("Malformed WAL record");
-            }
-            DecodeAndInsert(mem_.get(), seq, payload);
-            if (count > 0) {
-                max_seq = std::max(max_seq, seq + count - 1);
-            }
-            return Status::OK();
-        });
+        bool damaged = false;
+        Status s = WAL::ReadAll(
+            dbname_ + "/" + std::to_string(log_num) + ".log",
+            [&](const Slice& record) {
+                // A log is synced before its successor gets any data, so a
+                // hole here isn't a crash artifact and can't be skipped.
+                if (damaged_log != 0) {
+                    return Status::Corruption("log " + std::to_string(damaged_log) +
+                                              " is damaged but newer logs have data");
+                }
+                SequenceNumber seq;
+                uint32_t count;
+                Slice payload;
+                if (!DecodeBatchRecord(record, &seq, &count, &payload)) {
+                    return Status::Corruption("Malformed WAL record");
+                }
+                DecodeAndInsert(mem_.get(), seq, payload);
+                if (count > 0) max_seq = std::max(max_seq, seq + count - 1);
+                return Status::OK();
+            },
+            &damaged);
         if (!s.ok()) return s;
+        if (damaged && damaged_log == 0) damaged_log = log_num;
     }
-    last_sequence_.store(max_seq);
+    last_sequence_ = max_seq;
     return Status::OK();
 }
 
-Status DBImpl::MakeRoomForWrite(std::unique_lock<std::mutex>& lock) {
+Status DBImpl::RotateMemTable() {
+    uint64_t number = manifest_->NextFileNumber();
+    auto new_wal = std::make_unique<WAL>(
+        dbname_ + "/" + std::to_string(number) + ".log", number);
+    if (!new_wal->IsOpen()) return Status::IOError("Cannot create WAL in " + dbname_);
+    Status s = wal_->Sync();
+    if (!s.ok()) {
+        bg_error_ = s;
+        return s;
+    }
+
+    std::string detail = "{";
+    json::KV(&detail, "entries", mem_->NumEntries());
+    detail += ",";
+    json::KV(&detail, "bytes", mem_->ApproximateMemoryUsage());
+    detail += ",";
+    json::KV(&detail, "old_log", log_file_number_);
+    detail += ",";
+    json::KV(&detail, "new_log", number);
+    RecordEvent("rotate", detail + "}");
+
+    imm_ = std::move(mem_);
+    has_imm_ = true;
+    imm_log_file_number_ = log_file_number_;
+    mem_ = std::make_shared<MemTable>();
+    wal_ = std::move(new_wal);
+    log_file_number_ = number;
+    MaybeScheduleCompaction();
+    return Status::OK();
+}
+
+Status DBImpl::MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool force) {
     bool counted_stall = false;
     while (true) {
         if (!bg_error_.ok()) return bg_error_;
 
-        if (mem_->ApproximateMemoryUsage() <= options_.write_buffer_size) {
+        if (force ? mem_->IsEmpty()
+                  : mem_->ApproximateMemoryUsage() <= options_.write_buffer_size) {
             return Status::OK();
         }
-        if (imm_ != nullptr) {
-            // Previous memtable still flushing — wait for the background
-            // thread to finish before rotating again.
-            if (!counted_stall) {
-                stat_write_stalls_.fetch_add(1, std::memory_order_relaxed);
+
+        bool l0_full = static_cast<int>(current_version_->Files(0).size()) >= options_.l0_stall_trigger;
+        if (imm_ != nullptr || (l0_full && !force)) {
+            if (!counted_stall && !force) {
                 counted_stall = true;
+                stat_write_stalls_.fetch_add(1, std::memory_order_relaxed);
+                RecordEvent("stall", imm_ != nullptr
+                    ? "{\"reason\":\"previous memtable is still flushing\"}"
+                    : "{\"reason\":\"too many L0 files\"}");
             }
             bg_cv_.wait(lock);
             continue;
         }
-        if (static_cast<int>(current_version_->Files(0).size()) >= options_.l0_stall_trigger) {
-            // Too many L0 files: stall writes until compaction catches up.
-            if (!counted_stall) {
-                stat_write_stalls_.fetch_add(1, std::memory_order_relaxed);
-                counted_stall = true;
-            }
-            bg_cv_.wait(lock);
-            continue;
-        }
-
-        // Rotate: freeze the current memtable and switch to a fresh WAL so
-        // the frozen data's log can be deleted after the flush.
-        uint64_t new_log_number = manifest_->NextFileNumber();
-        std::string wal_name = dbname_ + "/" + std::to_string(new_log_number) + ".log";
-        auto new_wal = std::make_unique<WAL>(wal_name, new_log_number);
-
-        imm_ = mem_;
-        imm_log_file_number_ = log_file_number_;
-        mem_ = std::make_shared<MemTable>();
-        wal_ = std::move(new_wal);
-        log_file_number_ = new_log_number;
-
-        MaybeScheduleCompaction();
-        return Status::OK();
+        return RotateMemTable();
     }
 }
 
 Status DBImpl::Write(const WriteOptions& opts, WriteBatch* batch) {
-    uint32_t op_count = CountOps(batch);
+    Writer w;
+    w.batch = batch;
+    w.opts = opts;
 
     std::unique_lock<std::mutex> lock(mutex_);
+    writers_.push_back(&w);
+    w.cv.wait(lock, [&] { return w.done || writers_.front() == &w; });
+    if (w.done) return w.status;
 
-    Status s = MakeRoomForWrite(lock);
-    if (!s.ok()) return s;
+    // From here until this writer is popped, it is the only one touching the
+    // log and the memtable, even while the mutex is released.
+    Status s = MakeRoomForWrite(lock, batch == nullptr);
+    size_t group_size = 1;
 
-    SequenceNumber base_seq = last_sequence_.load(std::memory_order_relaxed) + 1;
-    last_sequence_.store(base_seq + op_count - 1, std::memory_order_release);
-    batch->sequence_number = base_seq;
+    if (s.ok() && batch != nullptr) {
+        SequenceNumber base = last_sequence_ + 1;
+        SequenceNumber next = base;
+        std::string merged;
+        const std::string* payload = &batch->payload;
+        size_t bytes = batch->payload.size();
 
-    // 1. WAL append (durability first), unless explicitly disabled.
-    if (!opts.disable_wal) {
-        std::string record;
-        EncodeBatchRecord(base_seq, op_count, batch->payload, &record);
-        s = wal_->AppendRecord(Slice(record));
-        if (opts.sync && s.ok()) s = wal_->Sync();
-        if (!s.ok()) return s;
+        batch->sequence_number = next;
+        next += CountOps(batch);
+        for (; group_size < writers_.size(); group_size++) {
+            Writer* f = writers_[group_size];
+            if (f->batch == nullptr || f->opts.disable_wal != opts.disable_wal ||
+                (f->opts.sync && !opts.sync) ||
+                bytes + f->batch->payload.size() > kMaxGroupBytes) {
+                break;
+            }
+            if (payload != &merged) {
+                merged = batch->payload;
+                payload = &merged;
+            }
+            merged += f->batch->payload;
+            bytes += f->batch->payload.size();
+            f->batch->sequence_number = next;
+            next += CountOps(f->batch);
+        }
+
+        std::shared_ptr<MemTable> mem = mem_;
+        WAL* wal = wal_.get();
+        lock.unlock();
+        if (!opts.disable_wal) {
+            std::string record;
+            EncodeBatchRecord(base, static_cast<uint32_t>(next - base), *payload, &record);
+            s = wal->AppendRecord(Slice(record));
+            if (s.ok() && opts.sync) s = wal->Sync();
+        }
+        if (s.ok()) DecodeAndInsert(mem.get(), base, Slice(*payload));
+        lock.lock();
+
+        if (s.ok()) {
+            last_sequence_ = next - 1;
+            stat_user_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            stat_writes_.fetch_add(group_size, std::memory_order_relaxed);
+            stat_write_groups_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            bg_error_ = s;
+        }
     }
 
-    // 2. Serialized MemTable insertion.
-    DecodeAndInsert(mem_.get(), base_seq, Slice(batch->payload));
-
-    return Status::OK();
+    for (size_t i = 0; i < group_size; i++) {
+        Writer* done = writers_.front();
+        writers_.pop_front();
+        if (done != &w) {
+            done->status = s;
+            done->done = true;
+            done->cv.notify_one();
+        }
+    }
+    if (!writers_.empty()) writers_.front()->cv.notify_one();
+    return s;
 }
 
 Status DBImpl::Put(const WriteOptions& opts, const Slice& key, const Slice& value) {
@@ -252,74 +326,60 @@ Status DBImpl::Delete(const WriteOptions& opts, const Slice& key) {
     return Write(opts, &batch);
 }
 
+DBImpl::ReadView DBImpl::AcquireView() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {mem_, imm_, current_version_, last_sequence_};
+}
+
 Status DBImpl::Get(const ReadOptions& opts, const Slice& key, std::string* value) {
-    std::shared_ptr<MemTable> mem;
-    std::shared_ptr<MemTable> imm;
-    std::shared_ptr<const Version> current;
-    SequenceNumber snapshot;
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        mem = mem_;
-        imm = imm_;
-        current = current_version_;
-        snapshot = last_sequence_.load(std::memory_order_acquire);
-    }
-
-    LookupKey lkey(key, snapshot);
+    stat_gets_.fetch_add(1, std::memory_order_relaxed);
+    ReadView view = AcquireView();
+    LookupKey lkey(key, view.sequence);
 
     Status s;
-    // 1. Probe Active MemTable
-    if (mem->Get(lkey, value, &s)) {
-        return s;
-    }
+    if (view.mem->Get(lkey, value, &s)) return s;
+    if (view.imm != nullptr && view.imm->Get(lkey, value, &s)) return s;
 
-    // 2. Probe Immutable MemTable
-    if (imm != nullptr && imm->Get(lkey, value, &s)) {
-        return s;
-    }
-
-    // 3. Probe the SSTables, newest data first.
     ReadOptions r_opts = opts;
     r_opts.block_cache = block_cache_.get();
+    r_opts.stats = &read_stats_;
     std::string encoded_lookup = lkey.internal_key().Encode();
-    Slice internal_key(encoded_lookup);
 
-    // L0 files may overlap: check newest to oldest (highest file number first).
-    std::vector<FileMetaData> l0_files;
-    current->GetOverlappingL0(key, key, &l0_files);
-    std::sort(l0_files.begin(), l0_files.end(),
-              [](const FileMetaData& a, const FileMetaData& b) {
-                  return a.number > b.number;
-              });
+    TableLookup result = TableLookup::kAbsent;
+    auto probe = [&](const FileMetaData& f) {
+        s = table_cache_->Get(r_opts, f.number, Slice(encoded_lookup), value, &result);
+        return !s.ok() || result != TableLookup::kAbsent;
+    };
+    auto finish = [&]() {
+        if (!s.ok() || result == TableLookup::kFound) return s;
+        return Status::NotFound("Key not found");
+    };
 
-    for (const FileMetaData& f : l0_files) {
-        TableLookup result;
-        s = table_cache_->Get(r_opts, f.number, internal_key, value, &result);
-        if (!s.ok()) return s;
-        if (result == TableLookup::kFound) return Status::OK();
-        if (result == TableLookup::kDeleted) return Status::NotFound("Key not found");
-    }
-
-    // 4. Probe Level 1 -> N (at most one candidate file per level).
-    for (int level = 1; level < kNumLevels; level++) {
-        const FileMetaData* f = current->FindFileInLevel(level, key);
-        if (f != nullptr) {
-            TableLookup result;
-            s = table_cache_->Get(r_opts, f->number, internal_key, value, &result);
-            if (!s.ok()) return s;
-            if (result == TableLookup::kFound) return Status::OK();
-            if (result == TableLookup::kDeleted) return Status::NotFound("Key not found");
+    // L0 files overlap, so the newest one holding the key wins.
+    const auto& l0 = view.version->Files(0);
+    for (auto it = l0.rbegin(); it != l0.rend(); ++it) {
+        if (key.compare(Slice(it->smallest.user_key)) < 0 ||
+            key.compare(Slice(it->largest.user_key)) > 0) {
+            continue;
         }
+        if (probe(*it)) return finish();
     }
-
+    for (int level = 1; level < kNumLevels; level++) {
+        const FileMetaData* f = view.version->FindFileInLevel(level, key);
+        if (f != nullptr && probe(*f)) return finish();
+    }
     return Status::NotFound("Key not found");
 }
 
 // --- Background work ---
 
+void DBImpl::RecordEvent(const char* type, std::string detail) {
+    events_.push_back({next_event_id_++, NowMillis(), type, std::move(detail)});
+    if (events_.size() > kMaxEvents) events_.pop_front();
+}
+
 void DBImpl::MaybeScheduleCompaction() {
-    if (shutting_down_) return;
+    if (shutting_down_ || !bg_error_.ok()) return;
     if (imm_ != nullptr || current_version_->PickCompactionLevel(options_) >= 0) {
         bg_work_pending_ = true;
         bg_work_cv_.notify_one();
@@ -335,256 +395,278 @@ void DBImpl::BackgroundThreadMain() {
         }
         bg_work_pending_ = false;
 
-        if (bg_error_.ok()) {
-            Status s = BackgroundCompaction(lock);
-            if (!s.ok()) bg_error_ = s;
+        Status s = BackgroundCompaction(lock);
+        bg_activity_ = "idle";
+        if (!s.ok() && !shutting_down_) {
+            bg_error_ = s;
+            std::string detail = "{";
+            json::KVStr(&detail, "error", Slice(s.ToString()));
+            RecordEvent("error", detail + "}");
         }
 
-        MaybeScheduleCompaction(); // More work? (e.g. cascading compactions)
-        bg_cv_.notify_all();       // Wake writers waiting on imm_ / stalls
-    }
-    // Final flush attempt on clean shutdown so no committed data lives only
-    // in the WAL longer than necessary (recovery would replay it anyway).
-    if (imm_ != nullptr && bg_error_.ok()) {
-        CompactMemTable(lock);
+        MaybeScheduleCompaction();
         bg_cv_.notify_all();
     }
 }
 
 Status DBImpl::BackgroundCompaction(std::unique_lock<std::mutex>& lock) {
-    // Minor compaction first: it unblocks writers.
-    if (imm_ != nullptr) {
-        return CompactMemTable(lock);
-    }
+    if (!bg_error_.ok()) return bg_error_;
+    if (imm_ != nullptr) return CompactMemTable(lock);
 
     int level = current_version_->PickCompactionLevel(options_);
-    if (level >= 0) {
-        return DoMajorCompaction(lock, level);
-    }
+    if (level >= 0) return DoMajorCompaction(lock, level);
     return Status::OK();
+}
+
+Status DBImpl::InstallVersion(VersionEdit* edit) {
+    Status s = manifest_->LogAndApply(edit, &current_version_);
+    if (s.ok()) live_versions_.push_back(current_version_);
+    return s;
 }
 
 Status DBImpl::CompactMemTable(std::unique_lock<std::mutex>& lock) {
     std::shared_ptr<MemTable> imm = imm_;
     uint64_t log_boundary = log_file_number_;
+    uint64_t number = manifest_->NextFileNumber();
+    pending_outputs_.insert(number);
+    std::string previous_activity = bg_activity_;
+    bg_activity_ = "flushing memtable to L0";
+    int64_t start = NowMillis();
 
     VersionEdit edit;
-    // Writing the table is long I/O — drop the lock. imm_ stays set, so
-    // writers keep waiting and no second flush can start (single bg thread).
     lock.unlock();
-    Status s = WriteLevel0Table(imm.get(), &edit);
+    Status s = WriteLevel0Table(imm.get(), number, &edit);
     lock.lock();
 
     if (s.ok()) {
-        // Everything in imm_ (and older) is now in an SSTable: logs below
-        // the current one are obsolete.
         edit.SetLogNumber(log_boundary);
-        edit.SetLastSequence(last_sequence_.load());
-        s = manifest_->LogAndApply(&edit, &current_version_);
+        edit.SetLastSequence(last_sequence_);
+        s = InstallVersion(&edit);
     }
+    pending_outputs_.erase(number);
+    bg_activity_ = previous_activity;
+    if (!s.ok()) return s;
 
-    if (s.ok()) {
-        imm_ = nullptr;
-        imm_log_file_number_ = 0;
-        stat_flushes_.fetch_add(1, std::memory_order_relaxed);
-        RemoveObsoleteFiles();
-    }
+    imm_ = nullptr;
+    has_imm_ = false;
+    imm_log_file_number_ = 0;
+    stat_flushes_.fetch_add(1, std::memory_order_relaxed);
+
+    std::string detail = "{";
+    json::KV(&detail, "file", number);
+    detail += ",";
+    json::KV(&detail, "entries", imm->NumEntries());
+    detail += ",";
+    json::KV(&detail, "bytes", edit.new_files_.empty() ? 0 : edit.new_files_[0].file_size);
+    detail += ",";
+    json::KV(&detail, "ms", static_cast<uint64_t>(NowMillis() - start));
+    RecordEvent("flush", detail + "}");
+
+    RemoveObsoleteFiles();
+    bg_cv_.notify_all();
     return s;
 }
 
-Status DBImpl::WriteLevel0Table(MemTable* mem, VersionEdit* edit) {
-    uint64_t file_number = manifest_->NextFileNumber();
+Status DBImpl::WriteLevel0Table(MemTable* mem, uint64_t file_number, VersionEdit* edit) {
     std::string filename = TableCache::TableFileName(dbname_, file_number);
-
     SSTableWriter writer(filename, options_);
 
     std::unique_ptr<lakestore::Iterator> iter(mem->NewIterator());
-    iter->SeekToFirst();
-
-    while (iter->Valid()) {
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
         writer.Add(iter->key(), iter->value());
-        iter->Next();
     }
 
     Status s = writer.Finish();
-
     if (s.ok() && writer.NumEntries() > 0) {
-        InternalKey smallest = InternalKey::Decode(writer.SmallestKey());
-        InternalKey largest = InternalKey::Decode(writer.LargestKey());
-        edit->AddFile(0, file_number, writer.FileSize(), smallest, largest);
-    } else if (s.ok()) {
-        std::filesystem::remove(filename);
+        edit->AddFile(0, file_number, writer.FileSize(),
+                      InternalKey::Decode(writer.SmallestKey()),
+                      InternalKey::Decode(writer.LargestKey()));
+        stat_table_bytes_.fetch_add(writer.FileSize(), std::memory_order_relaxed);
+    } else {
+        std::error_code ec;
+        std::filesystem::remove(filename, ec);
     }
-
     return s;
 }
 
-Status DBImpl::DoMajorCompaction(std::unique_lock<std::mutex>& lock, int level) {
-    // The version is immutable and pinned by shared_ptr; only this thread
-    // performs flushes/compactions, so the inputs cannot change under us.
-    std::shared_ptr<const Version> base = current_version_;
-    SequenceNumber smallest_snapshot = last_sequence_.load();
-
-    Compaction compaction(options_, level, base.get());
-    if (!compaction.PickInputs()) return Status::OK();
-
+// Merges c's inputs into new tables recorded in c's edit. Called with the
+// mutex held; releases it for the duration of the merge.
+Status DBImpl::MergeInputs(std::unique_lock<std::mutex>& lock, Compaction* c,
+                           SequenceNumber smallest_snapshot, uint64_t* dropped) {
     ReadOptions r_opts;
-    r_opts.fill_cache = false; // Don't pollute the cache during compaction
+    r_opts.fill_cache = false;
     r_opts.block_cache = block_cache_.get();
-
-    // Build the merged input iterator (long I/O follows — release the lock).
-    std::vector<lakestore::Iterator*> children;
-    for (int which = 0; which < 2; which++) {
-        for (const FileMetaData& f : compaction.inputs(which)) {
-            lakestore::Iterator* it = table_cache_->NewIterator(r_opts, f.number);
-            if (it == nullptr) {
-                for (auto* c : children) delete c;
-                return Status::IOError("Cannot open compaction input table");
-            }
-            children.push_back(it);
-        }
-    }
 
     lock.unlock();
 
-    MergingIterator merged(children); // Takes ownership of children
-    merged.SeekToFirst();
+    std::vector<lakestore::Iterator*> children;
+    for (int which = 0; which < 2; which++) {
+        for (const FileMetaData& f : c->inputs(which)) {
+            children.push_back(table_cache_->NewIterator(r_opts, f.number));
+        }
+    }
+    MergingIterator merged(children);
 
     Status s;
     std::unique_ptr<SSTableWriter> out;
     uint64_t out_number = 0;
     auto finish_output = [&]() {
         if (!out) return;
-        Status fs = out->Finish();
-        if (fs.ok() && out->NumEntries() > 0) {
-            compaction.edit()->AddFile(
-                level + 1, out_number, out->FileSize(),
-                InternalKey::Decode(out->SmallestKey()),
-                InternalKey::Decode(out->LargestKey()));
-        } else {
-            std::filesystem::remove(TableCache::TableFileName(dbname_, out_number));
-            if (!fs.ok() && s.ok()) s = fs;
+        s = out->Finish();
+        if (s.ok()) {
+            c->edit()->AddFile(c->level() + 1, out_number, out->FileSize(),
+                               InternalKey::Decode(out->SmallestKey()),
+                               InternalKey::Decode(out->LargestKey()));
+            stat_table_bytes_.fetch_add(out->FileSize(), std::memory_order_relaxed);
         }
         out.reset();
     };
 
-    while (merged.Valid() && s.ok()) {
-        InternalKey ikey = InternalKey::Decode(merged.key());
-
-        if (!compaction.ShouldDrop(ikey, smallest_snapshot)) {
-            if (!out) {
-                // File numbers come from the manifest counter; take the
-                // mutex briefly for the allocation.
-                lock.lock();
-                out_number = manifest_->NextFileNumber();
-                lock.unlock();
-                out = std::make_unique<SSTableWriter>(
-                    TableCache::TableFileName(dbname_, out_number), options_);
-            }
-            out->Add(merged.key(), merged.value());
-            if (out->FileSize() >= options_.target_file_size) {
-                finish_output();
-            }
+    for (merged.SeekToFirst(); merged.Valid() && s.ok(); merged.Next()) {
+        if (shutting_down_) {
+            s = Status::IOError("shutting down");
+            break;
         }
-        merged.Next();
+        // Don't make writers wait out a long merge for a memtable flush.
+        if (has_imm_) {
+            lock.lock();
+            if (imm_ != nullptr) s = CompactMemTable(lock);
+            lock.unlock();
+            if (!s.ok()) break;
+        }
+
+        if (c->ShouldDrop(InternalKey::Decode(merged.key()), smallest_snapshot)) {
+            (*dropped)++;
+            continue;
+        }
+        if (!out) {
+            lock.lock();
+            out_number = manifest_->NextFileNumber();
+            pending_outputs_.insert(out_number);
+            lock.unlock();
+            out = std::make_unique<SSTableWriter>(
+                TableCache::TableFileName(dbname_, out_number), options_);
+        }
+        out->Add(merged.key(), merged.value());
+        if (!out->status().ok()) {
+            s = out->status();
+        } else if (out->FileSize() >= options_.target_file_size) {
+            finish_output();
+        }
     }
-    finish_output();
+    if (s.ok()) s = merged.status();
+    if (s.ok()) finish_output();
+    out.reset();
 
     lock.lock();
+    return s;
+}
 
-    if (s.ok()) {
-        s = manifest_->LogAndApply(compaction.edit(), &current_version_);
-    }
-    if (s.ok()) {
-        stat_major_compactions_.fetch_add(1, std::memory_order_relaxed);
-        uint64_t input_bytes = 0;
-        for (int which = 0; which < 2; which++) {
-            for (const FileMetaData& f : compaction.inputs(which)) {
-                input_bytes += f.file_size;
-            }
-        }
-        stat_compacted_bytes_.fetch_add(input_bytes, std::memory_order_relaxed);
+Status DBImpl::DoMajorCompaction(std::unique_lock<std::mutex>& lock, int level) {
+    std::shared_ptr<const Version> base = current_version_;
+    Compaction compaction(options_, level, base.get());
+    if (!compaction.PickInputs(compact_cursor_[level])) return Status::OK();
+
+    bg_activity_ = "compacting L" + std::to_string(level) + " into L" + std::to_string(level + 1);
+    int64_t start = NowMillis();
+    uint64_t dropped = 0;
+
+    Status s = MergeInputs(lock, &compaction, last_sequence_, &dropped);
+    if (s.ok()) s = InstallVersion(compaction.edit());
+    pending_outputs_.clear();
+
+    if (!s.ok()) {
+        // The outputs were never installed, so this sweeps them up.
         RemoveObsoleteFiles();
-    } else {
-        // Clean up any orphaned outputs; the edit was never applied.
-        for (const auto& f : compaction.edit()->new_files_) {
-            std::filesystem::remove(TableCache::TableFileName(dbname_, f.number));
-            table_cache_->Evict(f.number);
+        return s;
+    }
+
+    uint64_t input_bytes = 0;
+    std::string inputs;
+    for (int which = 0; which < 2; which++) {
+        for (const FileMetaData& f : compaction.inputs(which)) {
+            input_bytes += f.file_size;
+            if (!inputs.empty()) inputs += ",";
+            inputs += std::to_string(f.number);
         }
     }
+    compact_cursor_[level] = compaction.inputs(0)[0].largest.user_key;
+
+    uint64_t output_bytes = 0;
+    std::string outputs;
+    for (const FileMetaData& f : compaction.edit()->new_files_) {
+        output_bytes += f.file_size;
+        if (!outputs.empty()) outputs += ",";
+        outputs += std::to_string(f.number);
+    }
+
+    std::string detail = "{";
+    json::KV(&detail, "from_level", level);
+    detail += ",";
+    json::KV(&detail, "to_level", level + 1);
+    detail += ",\"inputs\":[" + inputs + "],\"outputs\":[" + outputs + "],";
+    json::KV(&detail, "input_bytes", input_bytes);
+    detail += ",";
+    json::KV(&detail, "output_bytes", output_bytes);
+    detail += ",";
+    json::KV(&detail, "dropped_entries", dropped);
+    detail += ",";
+    json::KV(&detail, "ms", static_cast<uint64_t>(NowMillis() - start));
+    RecordEvent("compaction", detail + "}");
+
+    stat_major_compactions_.fetch_add(1, std::memory_order_relaxed);
+    stat_compacted_bytes_.fetch_add(input_bytes, std::memory_order_relaxed);
+    RemoveObsoleteFiles();
     return s;
 }
 
 void DBImpl::RemoveObsoleteFiles() {
-    // Collect the live set under the current state.
-    std::set<uint64_t> live_tables;
-    for (int level = 0; level < kNumLevels; level++) {
-        for (const auto& f : current_version_->Files(level)) {
-            live_tables.insert(f.number);
+    std::set<uint64_t> live = pending_outputs_;
+    auto keep = [&](const Version& v) {
+        for (int level = 0; level < kNumLevels; level++) {
+            for (const auto& f : v.Files(level)) live.insert(f.number);
+        }
+    };
+    keep(*current_version_);
+    for (auto it = live_versions_.begin(); it != live_versions_.end();) {
+        if (auto v = it->lock()) {
+            keep(*v);
+            ++it;
+        } else {
+            it = live_versions_.erase(it);
         }
     }
 
+    std::vector<std::filesystem::path> doomed;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(dbname_, ec)) {
         std::string name = entry.path().filename().string();
         std::string ext = entry.path().extension().string();
+        uint64_t num;
 
-        bool remove = false;
-        if (ext == ".ldb") {
-            uint64_t num = std::stoull(entry.path().stem().string());
-            if (live_tables.find(num) == live_tables.end()) {
-                remove = true;
+        if (ext == ".ldb" && ParseFileNumber(entry.path().stem().string(), &num)) {
+            if (live.count(num) == 0) {
                 table_cache_->Evict(num);
+                doomed.push_back(entry.path());
             }
-        } else if (ext == ".log") {
-            uint64_t num = std::stoull(entry.path().stem().string());
-            // Keep the active log, the imm log, and anything newer than the
-            // manifest's recovery boundary.
-            if (num < manifest_->LogNumber() &&
-                num != log_file_number_ &&
-                (imm_ == nullptr || num != imm_log_file_number_)) {
-                remove = true;
-            }
-        } else if (name.rfind("MANIFEST-", 0) == 0) {
-            // Only prune old manifests once a new one exists.
-            uint64_t current_manifest = manifest_->ManifestFileNumber();
-            if (current_manifest > 0 &&
-                name != "MANIFEST-" + std::to_string(current_manifest)) {
-                remove = true;
-            }
+        } else if (ext == ".log" && ParseFileNumber(entry.path().stem().string(), &num)) {
+            if (num < manifest_->LogNumber()) doomed.push_back(entry.path());
+        } else if (name.rfind("MANIFEST-", 0) == 0 && ParseFileNumber(name.substr(9), &num)) {
+            if (num != manifest_->ManifestFileNumber()) doomed.push_back(entry.path());
         } else if (name == "CURRENT.tmp") {
-            remove = true;
-        }
-
-        if (remove) {
-            std::filesystem::remove(entry.path(), ec);
+            doomed.push_back(entry.path());
         }
     }
+    for (const auto& path : doomed) std::filesystem::remove(path, ec);
 }
 
 Status DBImpl::FlushAll() {
+    Status s = Write(WriteOptions(), nullptr);
+    if (!s.ok()) return s;
+
     std::unique_lock<std::mutex> lock(mutex_);
-
-    // Force-rotate a non-empty active memtable.
-    if (!mem_->IsEmpty()) {
-        while (imm_ != nullptr && bg_error_.ok()) bg_cv_.wait(lock);
-        if (!bg_error_.ok()) return bg_error_;
-
-        uint64_t new_log_number = manifest_->NextFileNumber();
-        std::string wal_name = dbname_ + "/" + std::to_string(new_log_number) + ".log";
-        auto new_wal = std::make_unique<WAL>(wal_name, new_log_number);
-
-        imm_ = mem_;
-        imm_log_file_number_ = log_file_number_;
-        mem_ = std::make_shared<MemTable>();
-        wal_ = std::move(new_wal);
-        log_file_number_ = new_log_number;
-        MaybeScheduleCompaction();
-    }
-
-    // Wait for the flush and any cascading compactions to settle.
     while (bg_error_.ok() &&
-           (imm_ != nullptr || bg_work_pending_ ||
+           (imm_ != nullptr || bg_work_pending_ || bg_activity_ != "idle" ||
             current_version_->PickCompactionLevel(options_) >= 0)) {
         MaybeScheduleCompaction();
         bg_cv_.wait(lock);
@@ -655,39 +737,22 @@ lakestore::Iterator* DBImpl::NewInternalIterator() {
 }
 
 lakestore::Iterator* DBImpl::NewIterator() {
-    std::shared_ptr<MemTable> mem;
-    std::shared_ptr<MemTable> imm;
-    std::shared_ptr<const Version> current;
-    SequenceNumber snapshot;
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        mem = mem_;
-        imm = imm_;
-        current = current_version_;
-        snapshot = last_sequence_.load(std::memory_order_acquire);
-    }
-
+    ReadView view = AcquireView();
     ReadOptions r_opts;
     r_opts.block_cache = block_cache_.get();
 
     std::vector<lakestore::Iterator*> children;
-    children.push_back(mem->NewIterator());
-    if (imm) children.push_back(imm->NewIterator());
+    children.push_back(view.mem->NewIterator());
+    if (view.imm) children.push_back(view.imm->NewIterator());
     for (int level = 0; level < kNumLevels; level++) {
-        for (const auto& f : current->Files(level)) {
-            lakestore::Iterator* it = table_cache_->NewIterator(r_opts, f.number);
-            if (it != nullptr) children.push_back(it);
+        for (const auto& f : view.version->Files(level)) {
+            children.push_back(table_cache_->NewIterator(r_opts, f.number));
         }
     }
 
-    // Pin the memtables and the version for the iterator's lifetime.
-    std::vector<std::shared_ptr<const void>> pins;
-    pins.push_back(std::static_pointer_cast<const void>(mem));
-    if (imm) pins.push_back(std::static_pointer_cast<const void>(imm));
-    pins.push_back(std::static_pointer_cast<const void>(current));
-
-    return new DBIter(new MergingIterator(children), snapshot, std::move(pins));
+    std::vector<std::shared_ptr<const void>> pins{view.mem, view.version};
+    if (view.imm) pins.push_back(view.imm);
+    return new DBIter(new MergingIterator(children), view.sequence, std::move(pins));
 }
 
 } // namespace lakestore

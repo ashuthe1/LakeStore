@@ -213,9 +213,20 @@ const char* lakestore_iter_value(const lakestore_iterator_t* it, size_t* len) {
     return v.data;
 }
 
-char* lakestore_debug_json(lakestore_t* db) {
+char* lakestore_iter_get_error(const lakestore_iterator_t* it) {
+    Status s = it->rep->status();
+    return s.ok() ? nullptr : CopyString(s.ToString());
+}
+
+char* lakestore_debug_json(lakestore_t* db, size_t max_entries) {
     std::string json;
-    db->rep->DebugJSON(&json);
+    db->rep->DebugJSON(&json, max_entries);
+    return CopyString(json);
+}
+
+char* lakestore_debug_get_json(lakestore_t* db, const char* key, size_t key_len) {
+    std::string json;
+    db->rep->DebugGetJSON(Slice(key, key_len), &json);
     return CopyString(json);
 }
 

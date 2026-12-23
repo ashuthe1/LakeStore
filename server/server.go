@@ -1,6 +1,5 @@
-// Package server wires the pieces of a LakeStore node together: the C++
-// storage engine (via the FSM), the Raft consensus core, and the gRPC
-// surface (client KV API + inter-node Raft transport).
+// Package server wires a LakeStore node together: the storage engine behind
+// the replicated state machine, the Raft core, and the gRPC services.
 package server
 
 import (
@@ -10,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -19,28 +19,40 @@ import (
 
 	"github.com/ashuthe1/LakeStore/api/pb"
 	"github.com/ashuthe1/LakeStore/engine"
+	"github.com/ashuthe1/LakeStore/internal/rpc"
 	"github.com/ashuthe1/LakeStore/raft"
 )
 
 const (
-	proposalTimeout  = 5 * time.Second
-	readIndexTimeout = 5 * time.Second
-	maxScanLimit     = 10000
+	proposalTimeout = 5 * time.Second
+	readTimeout     = 5 * time.Second
+
+	maxProposalBatch = 512
+	maxProposalBytes = 1 << 20
+
+	maxScanLimit = 10000
+	maxScanBytes = 8 << 20
+
+	maxKeySize   = 64 << 10
+	maxValueSize = 16 << 20
 )
 
-// Config describes one node of a LakeStore cluster.
+// Config describes one node of a cluster.
 type Config struct {
 	ID         uint64
-	ListenAddr string            // gRPC bind address of this node
+	ListenAddr string
 	Peers      map[uint64]string // node ID -> address, including self
 	DataDir    string
 
-	// DebugAddr, when non-empty, serves the read-only inspector UI and its
-	// JSON API (debug.go) on this address. Keep it on localhost.
+	// DebugAddr serves the inspector if set. Keep it on localhost: it can
+	// write keys and inject network faults.
 	DebugAddr string
+	// DebugPeers maps node IDs to their inspectors. By default they are
+	// assumed to be 1000 ports above the peer addresses.
+	DebugPeers map[uint64]string
 
-	// SnapshotThreshold is the number of applied entries between Raft log
-	// compactions. 0 uses the default.
+	// SnapshotThreshold is how many entries are applied between snapshots
+	// (default 8192).
 	SnapshotThreshold uint64
 
 	EngineOptions *engine.Options
@@ -52,409 +64,463 @@ type Node struct {
 	cfg       Config
 	fsm       *FSM
 	rf        *raft.Raft
+	storage   *raft.FileStorage
 	transport *grpcTransport
+	faults    faults
 	grpc      *grpc.Server
 	listener  net.Listener
-	applyCh   chan raft.ApplyMsg
 	logger    *log.Logger
+	started   time.Time
+	history   history
 
 	debugSrv      *http.Server
 	debugListener net.Listener
 
-	mu             sync.Mutex
-	waiters        map[uint64]*waiterGroup
-	lastSnapshotAt uint64
-	closed         bool
+	// waitMu is held across raft.Start so that an entry can't be applied
+	// before its waiters are registered.
+	waitMu  sync.Mutex
+	waiters map[uint64]*waiterGroup
 
-	proposeCh chan proposal
-	stopCh    chan struct{}
+	lastSnapshotAt uint64 // apply loop only
+	snapshotBusy   chan struct{}
+	snapshots      sync.WaitGroup
+
+	proposeCh chan *proposal
+	applyCh   chan raft.ApplyMsg
 	applyDone chan struct{}
-}
-
-// waiterGroup tracks every client proposal batched into one log entry.
-type waiterGroup struct {
-	term  uint64
-	resps []chan error
+	closeOnce sync.Once
+	stopCh    chan struct{}
+	failed    chan error
 }
 
 type proposal struct {
-	cmd  Command
-	resp chan error
+	cmd   Command
+	resp  chan error
+	trace *opTrace
 }
 
-// maxProposalBatch bounds how many client commands share one Raft entry.
-const maxProposalBatch = 512
+// waiterGroup is every proposal batched into one log entry.
+type waiterGroup struct {
+	term  uint64
+	batch []*proposal
+}
 
-// NewNode boots a node: recovers the engine and Raft state, starts serving.
-func NewNode(cfg Config) (*Node, error) {
+// NewNode recovers a node from its data directory and starts serving.
+func NewNode(cfg Config) (_ *Node, err error) {
 	if cfg.SnapshotThreshold == 0 {
 		cfg.SnapshotThreshold = 8192
 	}
-	logger := cfg.Logger
-	if logger == nil {
-		logger = log.Default()
+	if cfg.Logger == nil {
+		cfg.Logger = log.Default()
 	}
-
-	fsm, err := NewFSM(cfg.DataDir+"/engine", cfg.EngineOptions)
-	if err != nil {
-		return nil, fmt.Errorf("node %d: open engine: %w", cfg.ID, err)
-	}
-
-	storage, err := raft.NewFileStorage(cfg.DataDir + "/raft")
-	if err != nil {
-		fsm.Close()
-		return nil, fmt.Errorf("node %d: raft storage: %w", cfg.ID, err)
-	}
-
-	peerIDs := make([]uint64, 0, len(cfg.Peers))
-	for id := range cfg.Peers {
-		peerIDs = append(peerIDs, id)
-	}
-	transport := newGRPCTransport(cfg.Peers)
-
-	applyCh := make(chan raft.ApplyMsg, 256)
-	rf, err := raft.New(cfg.ID, peerIDs, transport, storage, applyCh)
-	if err != nil {
-		fsm.Close()
-		transport.Close()
-		return nil, fmt.Errorf("node %d: raft: %w", cfg.ID, err)
+	if cfg.DebugPeers == nil {
+		cfg.DebugPeers = guessDebugPeers(cfg.Peers)
 	}
 
 	n := &Node{
-		cfg:       cfg,
-		fsm:       fsm,
-		rf:        rf,
-		transport: transport,
-		applyCh:   applyCh,
-		logger:    logger,
-		waiters:   make(map[uint64]*waiterGroup),
-		proposeCh: make(chan proposal, 4096),
-		stopCh:    make(chan struct{}),
-		applyDone: make(chan struct{}),
+		cfg:          cfg,
+		logger:       cfg.Logger,
+		started:      time.Now(),
+		waiters:      make(map[uint64]*waiterGroup),
+		snapshotBusy: make(chan struct{}, 1),
+		proposeCh:    make(chan *proposal, 4096),
+		applyCh:      make(chan raft.ApplyMsg, 256),
+		applyDone:    make(chan struct{}),
+		stopCh:       make(chan struct{}),
+		failed:       make(chan error, 1),
 	}
-	n.lastSnapshotAt = fsm.LastApplied()
 
-	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	var cleanup []func()
+	defer func() {
+		if err != nil {
+			for i := len(cleanup) - 1; i >= 0; i-- {
+				cleanup[i]()
+			}
+			err = fmt.Errorf("node %d: %w", cfg.ID, err)
+		}
+	}()
+
+	// Claim the port first, so a second copy of the node fails before it
+	// touches any data.
+	if n.listener, err = net.Listen("tcp", cfg.ListenAddr); err != nil {
+		return nil, err
+	}
+	cleanup = append(cleanup, func() { n.listener.Close() })
+
+	if n.fsm, err = NewFSM(filepath.Join(cfg.DataDir, "engine"), cfg.EngineOptions); err != nil {
+		return nil, fmt.Errorf("open engine: %w", err)
+	}
+	cleanup = append(cleanup, n.fsm.Close)
+
+	if n.storage, err = raft.NewFileStorage(filepath.Join(cfg.DataDir, "raft")); err != nil {
+		return nil, err
+	}
+	cleanup = append(cleanup, func() { n.storage.Close() })
+
+	if err = n.restoreFromDisk(); err != nil {
+		return nil, err
+	}
+
+	ids := make([]uint64, 0, len(cfg.Peers))
+	for id := range cfg.Peers {
+		ids = append(ids, id)
+	}
+	n.transport = newGRPCTransport(cfg.Peers, &n.faults)
+	cleanup = append(cleanup, n.transport.Close)
+
+	n.rf, err = raft.New(cfg.ID, ids, n.transport, n.storage, n.applyCh,
+		raft.WithTrailingLogs(cfg.SnapshotThreshold/4),
+		raft.WithObserver(n.observe))
 	if err != nil {
-		n.shutdownInternals()
-		return nil, fmt.Errorf("node %d: listen %s: %w", cfg.ID, cfg.ListenAddr, err)
+		return nil, err
 	}
-	n.listener = listener
+	cleanup = append(cleanup, n.rf.Kill)
+	if base, applied := n.rf.BaseIndex(), n.fsm.LastApplied(); applied < base {
+		return nil, fmt.Errorf("engine is at entry %d but the log only starts after %d, and there is no snapshot to bridge the gap", applied, base)
+	}
+	n.lastSnapshotAt = n.rf.Debug(0).SnapshotIndex
 
-	n.grpc = grpc.NewServer(grpc.MaxRecvMsgSize(64<<20), grpc.MaxSendMsgSize(64<<20))
-	pb.RegisterRaftTransportServer(n.grpc, &raftService{rf: rf})
+	if cfg.DebugAddr != "" {
+		if err = n.startDebugServer(cfg.DebugAddr); err != nil {
+			return nil, err
+		}
+	}
+
+	n.grpc = grpc.NewServer(
+		grpc.MaxRecvMsgSize(rpc.MaxMessageSize), grpc.MaxSendMsgSize(rpc.MaxMessageSize))
+	pb.RegisterRaftTransportServer(n.grpc, &raftService{rf: n.rf, faults: &n.faults})
 	pb.RegisterKVServer(n.grpc, &kvService{node: n})
 
 	go n.applyLoop()
 	go n.proposer()
 	go func() {
-		if err := n.grpc.Serve(listener); err != nil {
-			logger.Printf("node %d: grpc serve: %v", cfg.ID, err)
+		if err := n.grpc.Serve(n.listener); err != nil {
+			n.logger.Printf("grpc serve: %v", err)
 		}
 	}()
-
-	if cfg.DebugAddr != "" {
-		if err := n.startDebugServer(); err != nil {
-			n.Close()
-			return nil, fmt.Errorf("node %d: %w", cfg.ID, err)
-		}
-	}
-
-	logger.Printf("node %d: serving on %s", cfg.ID, cfg.ListenAddr)
+	n.logger.Printf("serving on %s", cfg.ListenAddr)
 	return n, nil
 }
 
-// Close stops serving and shuts down Raft and the engine.
+// restoreFromDisk brings an engine that is behind the stored snapshot up to
+// it: the entries in between are no longer in the log.
+func (n *Node) restoreFromDisk() error {
+	meta, data, err := n.storage.ReadSnapshot()
+	if err != nil {
+		return err
+	}
+	before := n.fsm.LastApplied()
+	if len(data) == 0 || (meta.Index != 0 && meta.Index <= before) {
+		return nil
+	}
+	if err := n.fsm.Restore(data); err != nil {
+		return err
+	}
+	if now := n.fsm.LastApplied(); now != before {
+		n.logger.Printf("engine was at entry %d, restored it from the snapshot at %d", before, now)
+		n.history.record("restore", now, "engine was behind the snapshot")
+	}
+	return nil
+}
+
 func (n *Node) Close() {
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
-		return
-	}
-	n.closed = true
-	for idx, wg := range n.waiters {
-		for _, resp := range wg.resps {
-			resp <- errors.New("node shutting down")
-		}
-		delete(n.waiters, idx)
-	}
-	n.mu.Unlock()
-	close(n.stopCh)
-
-	n.stopDebugServer()
-	n.grpc.Stop()
-	n.rf.Kill()
-
-	// Unblock the raft applier if it is mid-send, then wait for applyLoop.
-	go func() {
-		for {
-			select {
-			case <-n.applyCh:
-			case <-time.After(time.Second):
-				return
-			}
-		}
-	}()
-	select {
-	case <-n.applyDone:
-	case <-time.After(3 * time.Second):
-	}
-
-	n.transport.Close()
-	n.fsm.Close()
+	n.closeOnce.Do(func() {
+		close(n.stopCh)
+		n.stopDebugServer()
+		n.grpc.Stop()
+		n.rf.Kill()
+		<-n.applyDone
+		n.snapshots.Wait()
+		n.transport.Close()
+		n.storage.Close()
+		n.fsm.Close()
+	})
 }
 
-func (n *Node) shutdownInternals() {
-	n.rf.Kill()
-	n.transport.Close()
-	n.fsm.Close()
-}
+// Failed yields an error if the node had to stop because it could no longer
+// apply committed entries. The process should exit.
+func (n *Node) Failed() <-chan error { return n.failed }
 
-// Addr returns the address the node is actually listening on (useful when
-// the config used port 0).
 func (n *Node) Addr() string { return n.listener.Addr().String() }
 
-// IsLeader reports whether this node currently believes it is the leader.
 func (n *Node) IsLeader() bool {
 	_, isLeader := n.rf.GetState()
 	return isLeader
 }
 
-// --- apply loop ---
+// --- Apply loop ---
 
 func (n *Node) applyLoop() {
 	defer close(n.applyDone)
-	for msg := range n.applyCh {
-		if msg.CommandValid {
-			err := n.fsm.Apply(msg.CommandIndex, msg.Command)
-			if err != nil {
-				n.logger.Printf("node %d: FATAL apply %d: %v", n.cfg.ID, msg.CommandIndex, err)
-			}
-			n.notifyWaiters(msg.CommandIndex, msg.CommandTerm, err)
-			n.maybeSnapshot(msg.CommandIndex)
-		} else if msg.SnapshotValid {
-			if err := n.fsm.Restore(msg.SnapshotIndex, msg.Snapshot); err != nil {
-				n.logger.Printf("node %d: FATAL restore snapshot @%d: %v", n.cfg.ID, msg.SnapshotIndex, err)
-			} else {
-				n.mu.Lock()
-				if msg.SnapshotIndex > n.lastSnapshotAt {
-					n.lastSnapshotAt = msg.SnapshotIndex
-				}
-				n.mu.Unlock()
-			}
-		}
-
-		n.mu.Lock()
-		closed := n.closed
-		n.mu.Unlock()
-		if closed {
-			return
-		}
-	}
-}
-
-// notifyWaiters resolves every proposal batched into the entry at `index`.
-// If a different leader's entry landed there (term mismatch), the proposals
-// were lost and callers must retry against the new leader.
-func (n *Node) notifyWaiters(index uint64, entryTerm uint64, applyErr error) {
-	n.mu.Lock()
-	wg, ok := n.waiters[index]
-	if ok {
-		delete(n.waiters, index)
-	}
-	n.mu.Unlock()
-	if !ok {
-		return
-	}
-	err := applyErr
-	if err == nil && entryTerm != wg.term {
-		err = errNotLeader
-	}
-	for _, resp := range wg.resps {
-		resp <- err
-	}
-}
-
-func (n *Node) maybeSnapshot(appliedIndex uint64) {
-	n.mu.Lock()
-	due := appliedIndex >= n.lastSnapshotAt+n.cfg.SnapshotThreshold
-	n.mu.Unlock()
-	if !due {
-		return
-	}
-
-	data, applied, err := n.fsm.SnapshotBytes()
-	if err != nil {
-		n.logger.Printf("node %d: snapshot serialize: %v", n.cfg.ID, err)
-		return
-	}
-	if err := n.rf.Snapshot(applied, data); err != nil {
-		n.logger.Printf("node %d: snapshot compaction: %v", n.cfg.ID, err)
-		return
-	}
-	n.mu.Lock()
-	if applied > n.lastSnapshotAt {
-		n.lastSnapshotAt = applied
-	}
-	n.mu.Unlock()
-	n.logger.Printf("node %d: compacted raft log through index %d (%d KB snapshot)",
-		n.cfg.ID, applied, len(data)/1024)
-}
-
-// --- proposals ---
-
-var errNotLeader = errors.New("not the leader")
-
-// propose hands one command to the batching proposer and waits until it is
-// applied locally (or fails).
-func (n *Node) propose(cmd Command) error {
-	resp := make(chan error, 1)
-	select {
-	case n.proposeCh <- proposal{cmd: cmd, resp: resp}:
-	default:
-		return errors.New("proposal queue full")
-	}
-	select {
-	case err := <-resp:
-		return err
-	case <-time.After(proposalTimeout):
-		return errors.New("proposal timed out (no quorum?)")
-	case <-n.stopCh:
-		return errors.New("node shutting down")
-	}
-}
-
-// proposer coalesces concurrently submitted commands into single Raft
-// entries: one log append, one fsync, and one replication round then cover
-// the whole batch. This is where most of the write throughput comes from.
-func (n *Node) proposer() {
 	for {
-		var first proposal
+		var msg raft.ApplyMsg
 		select {
-		case first = <-n.proposeCh:
+		case msg = <-n.applyCh:
 		case <-n.stopCh:
 			return
 		}
 
-		batch := []proposal{first}
-	drain:
-		for len(batch) < maxProposalBatch {
-			select {
-			case p := <-n.proposeCh:
-				batch = append(batch, p)
-			default:
-				break drain
+		var err error
+		if msg.SnapshotValid {
+			if err = n.fsm.Restore(msg.Snapshot); err == nil {
+				n.lastSnapshotAt = max(n.lastSnapshotAt, msg.SnapshotIndex)
+				n.failWaiters(func(index uint64, _ *waiterGroup) bool { return index <= msg.SnapshotIndex })
 			}
+		} else if err = n.fsm.Apply(msg.CommandIndex, msg.Command); err == nil {
+			n.notifyWaiters(msg.CommandIndex, msg.CommandTerm)
+			n.maybeSnapshot(msg.CommandIndex)
 		}
-
-		cmds := make([]Command, len(batch))
-		for i, p := range batch {
-			cmds[i] = p.cmd
+		if err != nil {
+			// Skipping an entry would silently diverge from the other nodes.
+			n.logger.Printf("FATAL: %v", err)
+			n.history.record("failed", msg.CommandIndex, err.Error())
+			n.rf.Kill()
+			n.failed <- err
+			return
 		}
-
-		index, term, isLeader := n.rf.Start(EncodeCommands(cmds))
-		if !isLeader {
-			for _, p := range batch {
-				p.resp <- errNotLeader
-			}
-			continue
-		}
-
-		resps := make([]chan error, len(batch))
-		for i, p := range batch {
-			resps[i] = p.resp
-		}
-		n.mu.Lock()
-		n.waiters[index] = &waiterGroup{term: term, resps: resps}
-		n.mu.Unlock()
 	}
 }
 
-// linearizableRead performs the read barrier: capture the commit index at
-// the start of the read on the leader, and wait until the FSM has applied
-// through it. Combined with the leader check this gives read-your-writes and
-// monotonic semantics (a deposed leader can serve a stale read only within
-// one election timeout window).
-func (n *Node) linearizableRead() error {
-	if _, isLeader := n.rf.GetState(); !isLeader {
-		return errNotLeader
+func (n *Node) notifyWaiters(index, term uint64) {
+	n.waitMu.Lock()
+	wg := n.waiters[index]
+	delete(n.waiters, index)
+	n.waitMu.Unlock()
+	if wg == nil {
+		return
 	}
-	readIndex := n.rf.CommitIndex()
-	deadline := time.Now().Add(readIndexTimeout)
-	for n.fsm.LastApplied() < readIndex {
-		if time.Now().After(deadline) {
-			return errors.New("read index wait timed out")
+	var err error
+	if term != wg.term {
+		err = errNotLeader // another leader's entry took the slot
+	}
+	for _, p := range wg.batch {
+		p.trace.markApplied()
+		p.resp <- err
+	}
+}
+
+// failWaiters gives up on proposals whose outcome this node can't know.
+func (n *Node) failWaiters(match func(index uint64, wg *waiterGroup) bool) {
+	n.waitMu.Lock()
+	defer n.waitMu.Unlock()
+	for index, wg := range n.waiters {
+		if match(index, wg) {
+			delete(n.waiters, index)
+			for _, p := range wg.batch {
+				p.resp <- errLeadershipLost
+			}
 		}
-		time.Sleep(time.Millisecond)
 	}
-	if _, isLeader := n.rf.GetState(); !isLeader {
-		return errNotLeader
+}
+
+func (n *Node) maybeSnapshot(applied uint64) {
+	if applied < n.lastSnapshotAt+n.cfg.SnapshotThreshold {
+		return
+	}
+	select {
+	case n.snapshotBusy <- struct{}{}:
+	default:
+		return
+	}
+	n.lastSnapshotAt = applied
+	snap, err := n.fsm.BeginSnapshot()
+	if err != nil {
+		<-n.snapshotBusy
+		n.logger.Printf("snapshot: %v", err)
+		return
+	}
+
+	n.snapshots.Add(1)
+	go func() {
+		defer n.snapshots.Done()
+		defer func() { <-n.snapshotBusy }()
+		data, err := snap.Encode()
+		snap.Release()
+		if err == nil {
+			err = n.rf.Snapshot(snap.Index, data)
+		}
+		if err != nil {
+			n.logger.Printf("snapshot at entry %d: %v", snap.Index, err)
+			return
+		}
+		n.logger.Printf("snapshot at entry %d (%d KB)", snap.Index, len(data)/1024)
+	}()
+}
+
+// --- Proposals ---
+
+var (
+	errNotLeader      = errors.New("not the leader")
+	errLeadershipLost = errors.New("lost leadership before the write was confirmed; it may or may not have happened")
+	errQueueFull      = errors.New("too many writes in flight")
+	errTimedOut       = errors.New("write timed out (no quorum?); it may still happen")
+	errShuttingDown   = errors.New("node shutting down")
+)
+
+type invalidError string
+
+func (e invalidError) Error() string { return string(e) }
+
+func validateKey(key []byte) error {
+	switch {
+	case len(key) == 0:
+		return invalidError("empty key")
+	case key[0] == 0:
+		return invalidError("keys must not start with a zero byte (reserved)")
+	case len(key) > maxKeySize:
+		return invalidError(fmt.Sprintf("key is %d bytes, the limit is %d", len(key), maxKeySize))
 	}
 	return nil
 }
 
-func (n *Node) leaderHint() (uint64, string) {
-	id := n.rf.LeaderID()
-	if id == 0 {
-		return 0, ""
+// propose replicates one command and waits until it is applied here.
+func (n *Node) propose(cmd Command) error { return n.proposeTraced(cmd, nil) }
+
+func (n *Node) proposeTraced(cmd Command, trace *opTrace) error {
+	if err := validateKey(cmd.Key); err != nil {
+		return err
 	}
-	return id, n.cfg.Peers[id]
+	if len(cmd.Value) > maxValueSize {
+		return invalidError(fmt.Sprintf("value is %d bytes, the limit is %d", len(cmd.Value), maxValueSize))
+	}
+	if !n.IsLeader() {
+		return errNotLeader
+	}
+
+	p := &proposal{cmd: cmd, resp: make(chan error, 1), trace: trace}
+	select {
+	case n.proposeCh <- p:
+	default:
+		return errQueueFull
+	}
+	timeout := time.NewTimer(proposalTimeout)
+	defer timeout.Stop()
+	select {
+	case err := <-p.resp:
+		return err
+	case <-timeout.C:
+		return errTimedOut
+	case <-n.stopCh:
+		return errShuttingDown
+	}
 }
 
-func (n *Node) notLeaderStatus() error {
-	id, addr := n.leaderHint()
-	return status.Errorf(codes.FailedPrecondition,
-		"not the leader; leader_id=%d leader_addr=%s", id, addr)
+// proposer packs whatever is queued into one Raft entry, so that one fsync and
+// one replication round cover many writes.
+func (n *Node) proposer() {
+	var next *proposal
+	for {
+		if next == nil {
+			select {
+			case next = <-n.proposeCh:
+			case <-n.stopCh:
+				return
+			}
+		}
+		batch := []*proposal{next}
+		cmds := []Command{next.cmd}
+		size := len(next.cmd.Key) + len(next.cmd.Value)
+		next = nil
+
+	fill:
+		for len(batch) < maxProposalBatch {
+			select {
+			case p := <-n.proposeCh:
+				size += len(p.cmd.Key) + len(p.cmd.Value)
+				if size > maxProposalBytes {
+					next = p
+					break fill
+				}
+				batch = append(batch, p)
+				cmds = append(cmds, p.cmd)
+			default:
+				break fill
+			}
+		}
+		n.submit(batch, EncodeCommands(cmds))
+	}
 }
 
-// --- KV gRPC service ---
+func (n *Node) submit(batch []*proposal, data []byte) {
+	picked := time.Now()
+	n.waitMu.Lock()
+	index, term, isLeader := n.rf.Start(data)
+	if isLeader {
+		n.waiters[index] = &waiterGroup{term: term, batch: batch}
+		for _, p := range batch {
+			p.trace.markPlaced(picked, index, term, len(batch))
+		}
+	}
+	n.waitMu.Unlock()
+
+	if !isLeader {
+		for _, p := range batch {
+			p.resp <- errNotLeader
+		}
+	}
+}
+
+// readBarrier returns once a local read is linearizable: this node was
+// confirmed as the leader after the call began, and has applied everything
+// committed by then.
+func (n *Node) readBarrier(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	index, err := n.rf.ReadIndex(ctx)
+	if errors.Is(err, raft.ErrNotLeader) {
+		return errNotLeader
+	}
+	if err != nil {
+		return fmt.Errorf("could not confirm leadership: %w", err)
+	}
+	return n.fsm.WaitApplied(ctx, index)
+}
+
+// --- KV service ---
 
 type kvService struct {
 	pb.UnimplementedKVServer
 	node *Node
 }
 
+func (s *kvService) toStatus(err error) error {
+	var invalid invalidError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &invalid):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, errNotLeader):
+		id := s.node.rf.LeaderID()
+		return status.Errorf(codes.FailedPrecondition,
+			"not the leader; leader_id=%d leader_addr=%s", id, s.node.cfg.Peers[id])
+	default:
+		return status.Error(codes.Unavailable, err.Error())
+	}
+}
+
 func (s *kvService) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, error) {
-	if len(req.Key) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "empty key")
-	}
-	if len(req.Key) > 0 && req.Key[0] == 0 {
-		return nil, status.Error(codes.InvalidArgument, "keys must not start with a zero byte (reserved)")
-	}
 	err := s.node.propose(Command{Op: OpPut, Key: req.Key, Value: req.Value})
-	if errors.Is(err, errNotLeader) {
-		return nil, s.node.notLeaderStatus()
-	}
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, err.Error())
+		return nil, s.toStatus(err)
 	}
 	return &pb.PutResponse{}, nil
 }
 
 func (s *kvService) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteResponse, error) {
-	if len(req.Key) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "empty key")
-	}
-	err := s.node.propose(Command{Op: OpDelete, Key: req.Key})
-	if errors.Is(err, errNotLeader) {
-		return nil, s.node.notLeaderStatus()
-	}
-	if err != nil {
-		return nil, status.Error(codes.Unavailable, err.Error())
+	if err := s.node.propose(Command{Op: OpDelete, Key: req.Key}); err != nil {
+		return nil, s.toStatus(err)
 	}
 	return &pb.DeleteResponse{}, nil
 }
 
 func (s *kvService) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
-	if len(req.Key) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "empty key")
+	if err := validateKey(req.Key); err != nil {
+		return nil, s.toStatus(err)
 	}
 	if !req.AllowStale {
-		if err := s.node.linearizableRead(); err != nil {
-			if errors.Is(err, errNotLeader) {
-				return nil, s.node.notLeaderStatus()
-			}
-			return nil, status.Error(codes.Unavailable, err.Error())
+		if err := s.node.readBarrier(ctx); err != nil {
+			return nil, s.toStatus(err)
 		}
 	}
 	val, found, err := s.node.fsm.Get(req.Key)
@@ -465,21 +531,18 @@ func (s *kvService) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetRespons
 }
 
 func (s *kvService) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanResponse, error) {
-	limit := int(req.Limit)
-	if limit <= 0 || limit > maxScanLimit {
-		limit = maxScanLimit
+	if err := s.node.readBarrier(ctx); err != nil {
+		return nil, s.toStatus(err)
 	}
-	if err := s.node.linearizableRead(); err != nil {
-		if errors.Is(err, errNotLeader) {
-			return nil, s.node.notLeaderStatus()
-		}
-		return nil, status.Error(codes.Unavailable, err.Error())
+	limit := maxScanLimit
+	if req.Limit > 0 && req.Limit < maxScanLimit {
+		limit = int(req.Limit)
 	}
-	pairs, err := s.node.fsm.Scan(req.StartKey, limit)
+	pairs, more, err := s.node.fsm.Scan(req.StartKey, limit, maxScanBytes)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	resp := &pb.ScanResponse{}
+	resp := &pb.ScanResponse{More: more && len(pairs) != int(req.Limit)}
 	for _, kv := range pairs {
 		resp.Pairs = append(resp.Pairs, &pb.KeyValue{Key: kv[0], Value: kv[1]})
 	}
@@ -487,19 +550,14 @@ func (s *kvService) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanResp
 }
 
 func (s *kvService) Status(ctx context.Context, req *pb.StatusRequest) (*pb.StatusResponse, error) {
-	term, isLeader := s.node.rf.GetState()
-	state := "Follower"
-	if isLeader {
-		state = "Leader"
-	}
-	leaderID, leaderAddr := s.node.leaderHint()
+	info := s.node.rf.Debug(0)
 	return &pb.StatusResponse{
 		NodeId:      s.node.cfg.ID,
-		State:       state,
-		Term:        term,
-		LeaderId:    leaderID,
-		LeaderAddr:  leaderAddr,
-		CommitIndex: s.node.rf.CommitIndex(),
+		State:       info.State,
+		Term:        info.Term,
+		LeaderId:    info.LeaderID,
+		LeaderAddr:  s.node.cfg.Peers[info.LeaderID],
+		CommitIndex: info.CommitIndex,
 		LastApplied: s.node.fsm.LastApplied(),
 	}, nil
 }

@@ -1,8 +1,8 @@
 #include "sstable_writer.h"
 #include "../util/coding.h"
-#include <fcntl.h>
-#include <unistd.h>
-#include <stdexcept>
+#include "../util/crc32c.h"
+#include "../util/file_util.h"
+#include <algorithm>
 
 namespace lakestore {
 
@@ -79,10 +79,17 @@ SSTableWriter::~SSTableWriter() {
 
 void SSTableWriter::WriteRaw(const char* data, size_t n) {
     if (!io_status_.ok()) return;
-    ssize_t written = ::write(fd_, data, n);
-    if (written != static_cast<ssize_t>(n)) {
-        io_status_ = Status::IOError("Short write to SSTable: " + filename_);
-    }
+    io_status_ = WriteFully(fd_, data, n, filename_);
+    offset_ += n;
+}
+
+BlockHandle SSTableWriter::WriteBlock(const Slice& contents) {
+    BlockHandle handle = {offset_, contents.size};
+    WriteRaw(contents.data, contents.size);
+    char trailer[kBlockTrailerSize];
+    EncodeFixed32(trailer, crc32c::Value(contents.data, contents.size));
+    WriteRaw(trailer, sizeof(trailer));
+    return handle;
 }
 
 void SSTableWriter::Add(const Slice& key, const Slice& value) {
@@ -106,55 +113,35 @@ void SSTableWriter::Add(const Slice& key, const Slice& value) {
 
 void SSTableWriter::FlushDataBlock() {
     if (data_block_.empty()) return;
+    BlockHandle handle = WriteBlock(data_block_.Finish());
 
-    Slice raw_block = data_block_.Finish();
-
-    WriteRaw(raw_block.data, raw_block.size);
-
-    // Index entry: key = the LAST key stored in this block, value = the
-    // block's handle. A lookup seeks the index for the first entry whose
-    // key >= target, which is exactly the block that could contain it.
-    std::string handle_encoding;
-    PutVarint64(&handle_encoding, offset_);
-    PutVarint64(&handle_encoding, raw_block.size);
-    index_block_.Add(Slice(last_key_), handle_encoding);
-
-    offset_ += raw_block.size;
+    // The index key is the last key of the block, so seeking the index for
+    // the first entry >= target lands on the only block that can hold it.
+    std::string encoded;
+    PutVarint64(&encoded, handle.offset);
+    PutVarint64(&encoded, handle.size);
+    index_block_.Add(Slice(last_key_), encoded);
     data_block_.Reset();
 }
 
 Status SSTableWriter::Finish() {
     FlushDataBlock();
+    BlockHandle filter = WriteBlock(filter_block_.Finish());
+    BlockHandle index = WriteBlock(index_block_.Finish());
 
-    // Write Filter Block
-    Slice filter_slice = filter_block_.Finish();
-    WriteRaw(filter_slice.data, filter_slice.size);
-    BlockHandle filter_handle = {offset_, filter_slice.size};
-    offset_ += filter_slice.size;
-
-    // Write Index Block
-    Slice index_slice = index_block_.Finish();
-    WriteRaw(index_slice.data, index_slice.size);
-    BlockHandle index_handle = {offset_, index_slice.size};
-    offset_ += index_slice.size;
-
-    // Write Footer (40 bytes, fixed-width so the reader can locate it
-    // unambiguously at file_size - kFooterSize).
     std::string footer;
-    PutFixed64(&footer, filter_handle.offset);
-    PutFixed64(&footer, filter_handle.size);
-    PutFixed64(&footer, index_handle.offset);
-    PutFixed64(&footer, index_handle.size);
+    PutFixed64(&footer, filter.offset);
+    PutFixed64(&footer, filter.size);
+    PutFixed64(&footer, index.offset);
+    PutFixed64(&footer, index.size);
     PutFixed64(&footer, kTableMagicNumber);
     WriteRaw(footer.data(), footer.size());
-    offset_ += footer.size();
 
     if (io_status_.ok() && ::fsync(fd_) != 0) {
         io_status_ = Status::IOError("Failed to fsync SSTable: " + filename_);
     }
-    ::close(fd_);
+    if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
-
     return io_status_;
 }
 

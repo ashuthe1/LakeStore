@@ -16,9 +16,13 @@ struct BlockHandle {
 //   [data block 0] ... [data block N]
 //   [filter block]
 //   [index block]
-//   [footer: fixed64 x4 (filter/index handles) + fixed64 magic]  = 40 bytes
+//   [footer: fixed64 x4 (filter/index handles) + fixed64 magic]
+// Every block is followed by its crc32c, which the handle size excludes.
+// Tables with the V1 magic predate the checksums.
 constexpr size_t kFooterSize = 40;
-constexpr uint64_t kTableMagicNumber = 0xdb4775248b80fb57ULL;
+constexpr size_t kBlockTrailerSize = 4;
+constexpr uint64_t kTableMagicNumberV1 = 0xdb4775248b80fb57ULL;
+constexpr uint64_t kTableMagicNumber = 0xdb4775248b80fb58ULL;
 
 class SSTableWriter {
 public:
@@ -28,6 +32,7 @@ public:
     // Keys must be ENCODED internal keys, added in internal-key order.
     void Add(const Slice& key, const Slice& value);
     Status Finish();
+    Status status() const { return io_status_; }
 
     uint64_t FileSize() const { return offset_; }
     uint64_t NumEntries() const { return num_entries_; }
@@ -38,6 +43,7 @@ private:
 
     void FlushDataBlock();
     void WriteRaw(const char* data, size_t n);
+    BlockHandle WriteBlock(const Slice& contents);
 
     BloomFilter filter_block_;
     Options options_;

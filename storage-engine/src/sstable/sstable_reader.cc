@@ -1,6 +1,7 @@
 #include "sstable_reader.h"
 #include "sstable_writer.h" // for kFooterSize / kTableMagicNumber
 #include "../util/coding.h"
+#include "../util/crc32c.h"
 #include "../util/json_builder.h"
 #include "../cache/lru_cache.h"
 #include <fcntl.h>
@@ -12,17 +13,45 @@
 
 namespace lakestore {
 
-Status SSTableReader::ReadBlock(uint64_t offset, size_t size, Block** block) const {
-    char* buf = new char[size];
-    ssize_t bytes_read = ::pread(fd_, buf, size, offset);
-
-    if (bytes_read != static_cast<ssize_t>(size)) {
-        delete[] buf;
-        return Status::IOError("Failed to read complete block");
+Status SSTableReader::ReadRaw(uint64_t offset, uint64_t size, std::unique_ptr<char[]>* out) const {
+    const uint64_t trailer = checksummed_ ? kBlockTrailerSize : 0;
+    if (offset > file_size_ || size > file_size_ || offset + size + trailer > file_size_) {
+        return Corrupt("block handle out of range");
     }
 
-    *block = new Block(buf, size);
+    std::unique_ptr<char[]> buf(new char[size + trailer]);
+    size_t have = 0;
+    while (have < size + trailer) {
+        ssize_t r = ::pread(fd_, buf.get() + have, size + trailer - have, offset + have);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return Status::IOError("short read in table " + std::to_string(file_number_));
+        have += static_cast<size_t>(r);
+    }
+    if (checksummed_ && crc32c::Value(buf.get(), size) != DecodeFixed32(buf.get() + size)) {
+        return Corrupt("block checksum mismatch at offset " + std::to_string(offset));
+    }
+    *out = std::move(buf);
     return Status::OK();
+}
+
+Status SSTableReader::ReadBlock(uint64_t offset, size_t size, Block** block) const {
+    std::unique_ptr<char[]> buf;
+    Status s = ReadRaw(offset, size, &buf);
+    if (!s.ok()) return s;
+    if (size < sizeof(uint32_t) ||
+        DecodeFixed32(buf.get() + size - sizeof(uint32_t)) > size / sizeof(uint32_t) - 1) {
+        return Corrupt("malformed block at offset " + std::to_string(offset));
+    }
+    *block = new Block(buf.release(), size);
+    return Status::OK();
+}
+
+Status SSTableReader::Corrupt(const std::string& what) const {
+    return Status::Corruption("table " + std::to_string(file_number_) + ": " + what);
+}
+
+bool SSTableReader::MayContain(const Slice& user_key) const {
+    return filter_data_.empty() || BloomFilter::MayContain(filter_data_, user_key);
 }
 
 Status SSTableReader::GetBlock(const ReadOptions& opts, uint64_t offset, size_t size,
@@ -67,7 +96,7 @@ Status SSTableReader::Open(const std::string& filename, uint64_t file_number,
     }
 
     uint64_t magic = DecodeFixed64(footer_buf + 32);
-    if (magic != kTableMagicNumber) {
+    if (magic != kTableMagicNumber && magic != kTableMagicNumberV1) {
         ::close(fd);
         return Status::Corruption("Bad magic number: " + filename);
     }
@@ -81,6 +110,7 @@ Status SSTableReader::Open(const std::string& filename, uint64_t file_number,
     r->fd_ = fd;
     r->file_size_ = size;
     r->file_number_ = file_number;
+    r->checksummed_ = (magic == kTableMagicNumber);
 
     Status s = r->ReadBlock(index_offset, index_size, &r->index_block_);
     if (!s.ok()) {
@@ -89,12 +119,13 @@ Status SSTableReader::Open(const std::string& filename, uint64_t file_number,
     }
 
     if (filter_size > 0) {
-        char* fbuf = new char[filter_size];
-        if (::pread(fd, fbuf, filter_size, filter_offset) ==
-            static_cast<ssize_t>(filter_size)) {
-            r->filter_data_ = std::string(fbuf, filter_size);
+        std::unique_ptr<char[]> filter;
+        s = r->ReadRaw(filter_offset, filter_size, &filter);
+        if (!s.ok()) {
+            delete r;
+            return s;
         }
-        delete[] fbuf;
+        r->filter_data_.assign(filter.get(), filter_size);
     }
 
     *reader = r;
@@ -111,9 +142,12 @@ Status SSTableReader::Get(const ReadOptions& opts, const Slice& internal_key,
     *result = TableLookup::kAbsent;
     Slice user_key = ExtractUserKey(internal_key);
 
-    if (!filter_data_.empty() && !BloomFilter::MayContain(filter_data_, user_key)) {
-        return Status::OK(); // Definitely absent
+    bool may_contain = MayContain(user_key);
+    if (opts.stats) {
+        opts.stats->bloom_checks.fetch_add(1, std::memory_order_relaxed);
+        if (!may_contain) opts.stats->bloom_skips.fetch_add(1, std::memory_order_relaxed);
     }
+    if (!may_contain) return Status::OK();
 
     std::unique_ptr<lakestore::Iterator> iiter(index_block_->NewIterator());
     iiter->Seek(internal_key);
@@ -124,7 +158,7 @@ Status SSTableReader::Get(const ReadOptions& opts, const Slice& internal_key,
     uint64_t block_offset, block_size;
     if (!GetVarint64(&handle_val, &block_offset) ||
         !GetVarint64(&handle_val, &block_size)) {
-        return Status::Corruption("Bad block handle in index");
+        return Corrupt("bad block handle in index");
     }
 
     std::shared_ptr<Block> data_block;
@@ -137,9 +171,8 @@ Status SSTableReader::Get(const ReadOptions& opts, const Slice& internal_key,
     if (diter->Valid()) {
         // Seek landed on the newest entry with the same user key whose
         // sequence <= snapshot, OR on a later user key entirely.
-        InternalKey found = InternalKey::Decode(diter->key());
-        if (Slice(found.user_key) == user_key) {
-            if (found.type == kTypeValue) {
+        if (ExtractUserKey(diter->key()) == user_key) {
+            if ((ExtractTag(diter->key()) & 0xff) == kTypeValue) {
                 *value = diter->value().ToString();
                 *result = TableLookup::kFound;
             } else {

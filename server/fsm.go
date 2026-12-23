@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/gob"
 	"fmt"
@@ -11,20 +12,26 @@ import (
 	"github.com/ashuthe1/LakeStore/engine"
 )
 
-// appliedKey is a reserved engine key holding the index of the last Raft
-// entry applied to this engine. It is written in the SAME atomic batch as
-// the entry's effects, so engine state and the marker can never diverge.
-// The \x00 prefix keeps it out of user scans.
+// appliedKey holds the index of the last Raft entry applied to the engine. It
+// is written in the same batch as the entry's effects, so the two can't
+// diverge. Keys starting with \x00 are reserved and hidden from clients.
 var appliedKey = []byte("\x00lakestore:applied_index")
 
-// FSM is the replicated state machine: the storage engine plus apply
-// bookkeeping. All mutations flow through Apply/Restore in Raft log order.
+const restoreBatchBytes = 4 << 20
+
+// FSM is the replicated state machine on top of the storage engine. Apply and
+// Restore are only called from the node's apply loop.
 type FSM struct {
-	mu          sync.Mutex
-	dir         string
-	opts        *engine.Options
-	db          *engine.DB
-	lastApplied uint64
+	dir  string
+	opts *engine.Options
+
+	// mu keeps db from being closed or replaced while someone uses it.
+	mu sync.RWMutex
+	db *engine.DB
+
+	appliedMu sync.Mutex
+	applied   uint64
+	advanced  chan struct{} // closed and replaced whenever applied moves
 }
 
 func NewFSM(dir string, opts *engine.Options) (*FSM, error) {
@@ -32,16 +39,14 @@ func NewFSM(dir string, opts *engine.Options) (*FSM, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &FSM{dir: dir, opts: opts, db: db}
-
-	// Recover the applied-index high-water mark from the engine itself.
+	f := &FSM{dir: dir, opts: opts, db: db, advanced: make(chan struct{})}
 	val, found, err := db.Get(appliedKey)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	if found && len(val) == 8 {
-		f.lastApplied = binary.BigEndian.Uint64(val)
+		f.applied = binary.BigEndian.Uint64(val)
 	}
 	return f, nil
 }
@@ -53,204 +58,168 @@ func (f *FSM) Close() {
 }
 
 func (f *FSM) LastApplied() uint64 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.lastApplied
+	f.appliedMu.Lock()
+	defer f.appliedMu.Unlock()
+	return f.applied
 }
 
-// Apply executes one committed command. Idempotent: entries at or below the
-// applied high-water mark are skipped (Raft re-delivers entries after
-// restarts, since its apply floor is the last snapshot).
-func (f *FSM) Apply(index uint64, cmdBytes []byte) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+func (f *FSM) setApplied(index uint64) {
+	f.appliedMu.Lock()
+	defer f.appliedMu.Unlock()
+	f.applied = index
+	close(f.advanced)
+	f.advanced = make(chan struct{})
+}
 
-	if index <= f.lastApplied {
-		return nil // duplicate delivery
+// WaitApplied blocks until everything through index is applied.
+func (f *FSM) WaitApplied(ctx context.Context, index uint64) error {
+	for {
+		f.appliedMu.Lock()
+		done, advanced := f.applied >= index, f.advanced
+		f.appliedMu.Unlock()
+		if done {
+			return nil
+		}
+		select {
+		case <-advanced:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func putApplied(batch *engine.WriteBatch, index uint64) {
+	batch.Put(appliedKey, binary.BigEndian.AppendUint64(nil, index))
+}
+
+// Apply executes one committed entry. Raft re-delivers entries after a
+// restart, so those already applied are skipped; a gap is an error.
+func (f *FSM) Apply(index uint64, data []byte) error {
+	applied := f.LastApplied()
+	if index <= applied {
+		return nil
+	}
+	if index != applied+1 {
+		return fmt.Errorf("fsm: got entry %d right after %d", index, applied)
+	}
+	cmds, err := DecodeCommands(data)
+	if err != nil {
+		return fmt.Errorf("fsm: entry %d: %w", index, err)
 	}
 
 	batch := engine.NewWriteBatch()
 	defer batch.Destroy()
-
-	// Zero-length commands are Raft leader no-ops: they only advance the
-	// applied marker (linearizable reads wait on it). Non-empty payloads
-	// hold one or more commands (concurrent proposals are batched into a
-	// single entry) — all applied in one atomic engine batch.
-	if len(cmdBytes) > 0 {
-		cmds, err := DecodeCommands(cmdBytes)
-		if err != nil {
-			return fmt.Errorf("fsm: apply index %d: %w", index, err)
-		}
-		for _, cmd := range cmds {
-			switch cmd.Op {
-			case OpPut:
-				batch.Put(cmd.Key, cmd.Value)
-			case OpDelete:
-				batch.Delete(cmd.Key)
-			}
+	for _, cmd := range cmds {
+		if cmd.Op == OpPut {
+			batch.Put(cmd.Key, cmd.Value)
+		} else {
+			batch.Delete(cmd.Key)
 		}
 	}
-	var marker [8]byte
-	binary.BigEndian.PutUint64(marker[:], index)
-	batch.Put(appliedKey, marker[:])
+	putApplied(batch, index)
 
-	// No engine-level fsync: durability comes from the Raft log, which is
-	// fsync'd before entries commit. The engine's own WAL replays on crash.
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	// No fsync: anything the engine loses in a crash is still in the Raft log.
 	if err := f.db.Write(batch, false); err != nil {
-		return fmt.Errorf("fsm: apply index %d: %w", index, err)
+		return fmt.Errorf("fsm: entry %d: %w", index, err)
 	}
-	f.lastApplied = index
+	f.setApplied(index)
 	return nil
 }
 
-// Get reads directly from the local engine.
 func (f *FSM) Get(key []byte) ([]byte, bool, error) {
-	f.mu.Lock()
-	db := f.db
-	f.mu.Unlock()
-	return db.Get(key)
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.db.Get(key)
 }
 
-// Scan returns up to limit user pairs starting at startKey. Reserved keys
-// (\x00 prefix) are skipped.
-func (f *FSM) Scan(startKey []byte, limit int) ([][2][]byte, error) {
-	f.mu.Lock()
-	db := f.db
-	f.mu.Unlock()
-
-	it, err := db.NewIterator()
+// Scan returns pairs from startKey on until it has limit of them or about
+// maxBytes of data. more tells whether it stopped short of the end.
+func (f *FSM) Scan(startKey []byte, limit, maxBytes int) (pairs [][2][]byte, more bool, err error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	it, err := f.db.NewIterator()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer it.Close()
 
-	var out [][2][]byte
-	if len(startKey) > 0 {
-		it.Seek(startKey)
-	} else {
-		it.SeekToFirst()
+	if len(startKey) == 0 || startKey[0] == 0 {
+		startKey = []byte{1}
 	}
-	for ; it.Valid() && len(out) < limit; it.Next() {
-		k := it.Key()
-		if len(k) > 0 && k[0] == 0 {
-			continue // reserved namespace
+	size := 0
+	for it.Seek(startKey); it.Valid(); it.Next() {
+		if len(pairs) == limit || size >= maxBytes {
+			return pairs, true, nil
 		}
-		out = append(out, [2][]byte{k, it.Value()})
+		k, v := it.Key(), it.Value()
+		pairs = append(pairs, [2][]byte{k, v})
+		size += len(k) + len(v)
 	}
-	return out, nil
+	return pairs, false, it.Err()
 }
-
-// DebugEngineJSON returns the engine's internal-state JSON (inspector UI).
-func (f *FSM) DebugEngineJSON() (string, error) {
-	f.mu.Lock()
-	db := f.db
-	f.mu.Unlock()
-	return db.DebugJSON()
-}
-
-// DebugSSTableJSON dumps one SSTable's entries + structure (inspector UI).
-func (f *FSM) DebugSSTableJSON(fileNumber uint64) (string, error) {
-	f.mu.Lock()
-	db := f.db
-	f.mu.Unlock()
-	return db.DebugSSTableJSON(fileNumber)
-}
-
-// DebugWALJSON decodes one engine WAL file (inspector UI).
-func (f *FSM) DebugWALJSON(fileNumber uint64) (string, error) {
-	f.mu.Lock()
-	db := f.db
-	f.mu.Unlock()
-	return db.DebugWALJSON(fileNumber)
-}
-
-// DebugManifestJSON decodes one MANIFEST file (inspector UI).
-func (f *FSM) DebugManifestJSON(fileNumber uint64) (string, error) {
-	f.mu.Lock()
-	db := f.db
-	f.mu.Unlock()
-	return db.DebugManifestJSON(fileNumber)
-}
-
-// DecodeSnapshotForDebug summarizes a raft snapshot blob (inspector UI).
-func DecodeSnapshotForDebug(data []byte, samplePairs int) (map[string]any, error) {
-	var payload snapshotPayload
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&payload); err != nil {
-		return nil, err
-	}
-	sample := make([]map[string]string, 0, samplePairs)
-	for i, kv := range payload.Pairs {
-		if i >= samplePairs {
-			break
-		}
-		v := kv[1]
-		if len(v) > 128 {
-			v = v[:128]
-		}
-		sample = append(sample, map[string]string{"key": string(kv[0]), "value": string(v)})
-	}
-	return map[string]any{
-		"applied_index": payload.AppliedIndex,
-		"pair_count":    len(payload.Pairs),
-		"sample_pairs":  sample,
-	}, nil
-}
-
-// --- Snapshots ---
-// Snapshot format (gob): SnapshotPayload with the applied index and every
-// user + reserved pair. Fine for the scale this project targets; a
-// production system would stream chunks instead.
 
 type snapshotPayload struct {
 	AppliedIndex uint64
 	Pairs        [][2][]byte
 }
 
-// SnapshotBytes serializes the full state through the engine's stable
-// snapshot iterator.
-func (f *FSM) SnapshotBytes() ([]byte, uint64, error) {
-	f.mu.Lock()
-	db := f.db
-	applied := f.lastApplied
-	f.mu.Unlock()
-
-	it, err := db.NewIterator()
-	if err != nil {
-		return nil, 0, err
-	}
-	defer it.Close()
-
-	payload := snapshotPayload{AppliedIndex: applied}
-	for it.SeekToFirst(); it.Valid(); it.Next() {
-		k := it.Key()
-		if bytes.Equal(k, appliedKey) {
-			continue // re-written on restore with the snapshot's own index
-		}
-		payload.Pairs = append(payload.Pairs, [2][]byte{k, it.Value()})
-	}
-
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(&payload); err != nil {
-		return nil, 0, err
-	}
-	return buf.Bytes(), applied, nil
+// FSMSnapshot is a frozen view of the state machine. Apply can go on while it
+// is being encoded.
+type FSMSnapshot struct {
+	Index uint64
+	fsm   *FSM
+	it    *engine.Iterator
 }
 
-// Restore replaces the entire engine state with the snapshot: the engine
-// directory is wiped and rebuilt, so keys absent from the snapshot vanish.
-func (f *FSM) Restore(snapshotIndex uint64, data []byte) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if snapshotIndex <= f.lastApplied {
-		return nil // we already have newer state
+func (f *FSM) BeginSnapshot() (*FSMSnapshot, error) {
+	f.mu.RLock()
+	it, err := f.db.NewIterator()
+	if err != nil {
+		f.mu.RUnlock()
+		return nil, err
 	}
+	return &FSMSnapshot{Index: f.LastApplied(), fsm: f, it: it}, nil
+}
 
+func (s *FSMSnapshot) Release() {
+	s.it.Close()
+	s.fsm.mu.RUnlock()
+}
+
+func (s *FSMSnapshot) Encode() ([]byte, error) {
+	payload := snapshotPayload{AppliedIndex: s.Index}
+	for s.it.SeekToFirst(); s.it.Valid(); s.it.Next() {
+		k := s.it.Key()
+		if !bytes.Equal(k, appliedKey) {
+			payload.Pairs = append(payload.Pairs, [2][]byte{k, s.it.Value()})
+		}
+	}
+	if err := s.it.Err(); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(&payload); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// Restore replaces the engine's contents with a snapshot, unless they are
+// newer. The applied marker goes in last: after a crash halfway through, the
+// engine looks empty and NewNode restores it again.
+func (f *FSM) Restore(data []byte) error {
 	var payload snapshotPayload
 	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&payload); err != nil {
 		return fmt.Errorf("fsm: decode snapshot: %w", err)
 	}
+	if payload.AppliedIndex <= f.LastApplied() {
+		return nil
+	}
 
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.db.Close()
 	if err := os.RemoveAll(f.dir); err != nil {
 		return fmt.Errorf("fsm: wipe for restore: %w", err)
@@ -261,18 +230,51 @@ func (f *FSM) Restore(snapshotIndex uint64, data []byte) error {
 	}
 	f.db = db
 
-	batch := engine.NewWriteBatch()
-	defer batch.Destroy()
-	for _, kv := range payload.Pairs {
-		batch.Put(kv[0], kv[1])
+	for i := 0; ; {
+		batch := engine.NewWriteBatch()
+		for size := 0; i < len(payload.Pairs) && size < restoreBatchBytes; i++ {
+			kv := payload.Pairs[i]
+			batch.Put(kv[0], kv[1])
+			size += len(kv[0]) + len(kv[1])
+		}
+		last := i == len(payload.Pairs)
+		if last {
+			putApplied(batch, payload.AppliedIndex)
+		}
+		err := db.Write(batch, last)
+		batch.Destroy()
+		if err != nil {
+			return fmt.Errorf("fsm: restore: %w", err)
+		}
+		if last {
+			break
+		}
 	}
-	var marker [8]byte
-	binary.BigEndian.PutUint64(marker[:], snapshotIndex)
-	batch.Put(appliedKey, marker[:])
-
-	if err := f.db.Write(batch, true); err != nil {
-		return fmt.Errorf("fsm: restore write: %w", err)
-	}
-	f.lastApplied = snapshotIndex
+	f.setApplied(payload.AppliedIndex)
 	return nil
+}
+
+// debug runs one of the engine's introspection calls.
+func (f *FSM) debug(call func(*engine.DB) (string, error)) (string, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return call(f.db)
+}
+
+// DecodeSnapshotForDebug summarizes a snapshot for the inspector.
+func DecodeSnapshotForDebug(data []byte, samplePairs int) (map[string]any, error) {
+	var payload snapshotPayload
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	sample := make([]map[string]string, 0, samplePairs)
+	for _, kv := range payload.Pairs[:min(samplePairs, len(payload.Pairs))] {
+		v, _ := previewString(kv[1])
+		sample = append(sample, map[string]string{"key": string(kv[0]), "value": v})
+	}
+	return map[string]any{
+		"applied_index": payload.AppliedIndex,
+		"pair_count":    len(payload.Pairs),
+		"sample_pairs":  sample,
+	}, nil
 }

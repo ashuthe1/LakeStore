@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 
 namespace lakestore {
 
@@ -11,10 +12,10 @@ inline uint32_t Hash(const char* data, size_t n, uint32_t seed) {
     uint32_t hash = seed;
 
     const int nblocks = n / 4;
-    const uint32_t* blocks = reinterpret_cast<const uint32_t*>(data);
 
     for (int i = 0; i < nblocks; i++) {
-        uint32_t k = blocks[i];
+        uint32_t k;
+        std::memcpy(&k, data + i * 4, 4);
         k *= m;
         k = (k << 15) | (k >> 17);
         k *= n_const;

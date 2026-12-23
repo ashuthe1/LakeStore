@@ -514,3 +514,11 @@ TEST(MergingIteratorTest, MergesSortedStreamsNewestFirst) {
     EXPECT_EQ(seen[2], (std::pair<std::string, SequenceNumber>{"b", 6}));
     EXPECT_EQ(seen[3], (std::pair<std::string, SequenceNumber>{"c", 11}));
 }
+
+TEST(CRC32C, HardwareMatchesPortable) {
+    std::string data;
+    for (int i = 0; i < 300; i++) data.push_back(static_cast<char>(i * 31));
+    for (size_t n = 0; n < data.size(); n++) {
+        ASSERT_EQ(crc32c::Extend(7, data.data(), n), crc32c::ExtendPortable(7, data.data(), n)) << n;
+    }
+}

@@ -1,13 +1,18 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
+
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#elif defined(__SSE4_2__)
+#include <nmmintrin.h>
+#endif
 
 namespace lakestore {
 namespace crc32c {
 
 // CRC32C (Castagnoli polynomial, reflected: 0x82F63B78).
-// The lookup table is generated once at startup, which guarantees every
-// entry is correct instead of embedding 256 hand-copied constants.
 class Table {
 public:
     Table() {
@@ -22,19 +27,38 @@ public:
     uint32_t entries[256];
 };
 
-inline const uint32_t* TableEntries() {
+inline uint32_t ExtendPortable(uint32_t crc, const char* data, size_t n) {
     static const Table table;
-    return table.entries;
-}
-
-// Extend `crc` (state, NOT the finalized value) with `data[0, n)`.
-inline uint32_t Extend(uint32_t crc, const char* data, size_t n) {
-    const uint32_t* t = TableEntries();
     uint32_t c = crc ^ 0xFFFFFFFFu;
     for (size_t i = 0; i < n; i++) {
-        c = (c >> 8) ^ t[(c ^ static_cast<uint8_t>(data[i])) & 0xFF];
+        c = (c >> 8) ^ table.entries[(c ^ static_cast<uint8_t>(data[i])) & 0xFF];
     }
     return c ^ 0xFFFFFFFFu;
+}
+
+inline uint32_t Extend(uint32_t crc, const char* data, size_t n) {
+#if defined(__ARM_FEATURE_CRC32) || defined(__SSE4_2__)
+    uint32_t c = crc ^ 0xFFFFFFFFu;
+    for (; n >= 8; data += 8, n -= 8) {
+        uint64_t word;
+        std::memcpy(&word, data, 8);
+#if defined(__ARM_FEATURE_CRC32)
+        c = __crc32cd(c, word);
+#else
+        c = static_cast<uint32_t>(_mm_crc32_u64(c, word));
+#endif
+    }
+    for (; n > 0; data++, n--) {
+#if defined(__ARM_FEATURE_CRC32)
+        c = __crc32cb(c, static_cast<uint8_t>(*data));
+#else
+        c = _mm_crc32_u8(c, static_cast<uint8_t>(*data));
+#endif
+    }
+    return c ^ 0xFFFFFFFFu;
+#else
+    return ExtendPortable(crc, data, n);
+#endif
 }
 
 inline uint32_t Value(const char* data, size_t n) {

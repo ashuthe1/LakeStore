@@ -94,6 +94,9 @@ public:
     Status LogAndApply(VersionEdit* edit, std::shared_ptr<const Version>* current);
 
     uint64_t NextFileNumber() { return next_file_number_++; }
+    void MarkFileNumberUsed(uint64_t num) {
+        if (num >= next_file_number_) next_file_number_ = num + 1;
+    }
     uint64_t LogNumber() const { return log_number_; }
     SequenceNumber LastSequence() const { return last_sequence_; }
     void SetLastSequence(SequenceNumber seq) { last_sequence_ = seq; }

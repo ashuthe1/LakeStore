@@ -58,7 +58,7 @@ Status TableCache::Get(const ReadOptions& opts, uint64_t file_number,
 Iterator* TableCache::NewIterator(const ReadOptions& opts, uint64_t file_number) {
     std::shared_ptr<SSTableReader> reader;
     Status s = GetReader(file_number, &reader);
-    if (!s.ok()) return nullptr;
+    if (!s.ok()) return new ErrorIterator(s);
     return new TableIterator(reader.get(), reader, opts);
 }
 

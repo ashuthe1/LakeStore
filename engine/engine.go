@@ -229,13 +229,29 @@ func (it *Iterator) Seek(key []byte) {
 
 func (it *Iterator) Next() { C.lakestore_iter_next(it.ptr) }
 
-// DebugJSON returns a JSON document describing the engine's internal state
-// (memtables, levels, files, caches). Read-only; safe under load.
-func (db *DB) DebugJSON() (string, error) {
+// Err reports why iteration stopped: nil at the end of the data, otherwise
+// the read error that cut it short. Check it once Valid returns false.
+func (it *Iterator) Err() error { return toErr(C.lakestore_iter_get_error(it.ptr)) }
+
+// DebugJSON describes the engine's internal state (memtables, levels, files,
+// caches, recent events), listing at most maxEntries per memtable.
+func (db *DB) DebugJSON(maxEntries int) (string, error) {
 	if db.ptr == nil {
 		return "", ErrClosed
 	}
-	cjson := C.lakestore_debug_json(db.ptr)
+	cjson := C.lakestore_debug_json(db.ptr, C.size_t(maxEntries))
+	defer C.lakestore_free(unsafe.Pointer(cjson))
+	return C.GoString(cjson), nil
+}
+
+// DebugGetJSON explains the path a lookup of key takes through the memtables
+// and levels.
+func (db *DB) DebugGetJSON(key []byte) (string, error) {
+	if db.ptr == nil {
+		return "", ErrClosed
+	}
+	cjson := C.lakestore_debug_get_json(db.ptr, bytePtr(key), C.size_t(len(key)))
+	runtime.KeepAlive(key)
 	defer C.lakestore_free(unsafe.Pointer(cjson))
 	return C.GoString(cjson), nil
 }

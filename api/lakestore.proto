@@ -48,6 +48,9 @@ message ScanRequest {
 
 message ScanResponse {
   repeated KeyValue pairs = 1;
+  // The response hit a server limit before the requested one. Continue from
+  // just after the last returned key.
+  bool more = 2;
 }
 
 message KeyValue {
@@ -59,7 +62,7 @@ message StatusRequest {}
 
 message StatusResponse {
   uint64 node_id = 1;
-  string state = 2; // Follower / Candidate / Leader
+  string state = 2; // Follower / PreCandidate / Candidate / Leader
   uint64 term = 3;
   uint64 leader_id = 4;
   string leader_addr = 5;
@@ -72,7 +75,8 @@ message StatusResponse {
 service RaftTransport {
   rpc RequestVote(RequestVoteArgs) returns (RequestVoteReply);
   rpc AppendEntries(AppendEntriesArgs) returns (AppendEntriesReply);
-  rpc InstallSnapshot(InstallSnapshotArgs) returns (InstallSnapshotReply);
+  // The first message carries the metadata; data is split across all of them.
+  rpc InstallSnapshot(stream InstallSnapshotArgs) returns (InstallSnapshotReply);
 }
 
 message Entry {
@@ -86,6 +90,8 @@ message RequestVoteArgs {
   uint64 candidate_id = 2;
   uint64 last_log_index = 3;
   uint64 last_log_term = 4;
+  // Asks whether the vote would be granted, without changing any state.
+  bool pre_vote = 5;
 }
 
 message RequestVoteReply {

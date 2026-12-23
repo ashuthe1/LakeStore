@@ -106,6 +106,15 @@ inline Slice ExtractUserKey(const Slice& internal_key) {
     return Slice(internal_key.data, internal_key.size >= 8 ? internal_key.size - 8 : 0);
 }
 
+// The packed (seq << 8 | type) trailer of an encoded internal key.
+inline uint64_t ExtractTag(const Slice& internal_key) {
+    uint64_t packed = 0;
+    if (internal_key.size >= 8) {
+        std::memcpy(&packed, internal_key.data + internal_key.size - 8, 8);
+    }
+    return packed;
+}
+
 // Compare two ENCODED internal keys without heap allocation.
 // Order matches CompareInternalKeys: user key ascending, sequence descending.
 // A plain memcmp of encoded keys is WRONG (the little-endian tag bytes and
@@ -115,14 +124,9 @@ inline int CompareEncodedInternalKeys(const Slice& a, const Slice& b) {
     int r = ExtractUserKey(a).compare(ExtractUserKey(b));
     if (r != 0) return r;
 
-    auto decode_tag = [](const Slice& s) {
-        uint64_t packed = 0;
-        std::memcpy(&packed, s.data + s.size - 8, 8);
-        return packed;
-    };
-    // packed = (seq << 8) | type. Larger seq (newer) must sort FIRST.
-    uint64_t atag = decode_tag(a);
-    uint64_t btag = decode_tag(b);
+    // Larger seq (newer) sorts first.
+    uint64_t atag = ExtractTag(a);
+    uint64_t btag = ExtractTag(b);
     if (atag > btag) return -1;
     if (atag < btag) return 1;
     return 0;

@@ -15,6 +15,7 @@ void MemTable::Add(SequenceNumber seq, ValueType type, const Slice& key, const S
     // Approximate size: key size + value size + internal metadata + pointer overhead
     size_t entry_size = key.size + value.size + 8 /* tag */ + 32 /* node overhead estimate */;
     memory_usage_.fetch_add(entry_size, std::memory_order_relaxed);
+    num_entries_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool MemTable::Get(const LookupKey& key, std::string* value, Status* s) const {

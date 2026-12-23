@@ -100,7 +100,9 @@ LRUCache::LRUCache(size_t capacity_bytes) : capacity_(capacity_bytes) {
 }
 
 std::shared_ptr<Block> LRUCache::Lookup(uint64_t file_number, uint64_t offset) {
-    return shards_[Shard(file_number, offset)]->Lookup({file_number, offset});
+    auto block = shards_[Shard(file_number, offset)]->Lookup({file_number, offset});
+    (block ? hits_ : misses_).fetch_add(1, std::memory_order_relaxed);
+    return block;
 }
 
 void LRUCache::Insert(uint64_t file_number, uint64_t offset, std::shared_ptr<Block> block, size_t charge) {

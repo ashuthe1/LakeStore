@@ -1,22 +1,21 @@
 package server
 
-// The inspector: a read-only debug HTTP server embedded in each node. It
-// exposes the node's internal state — Raft log with decoded commands, engine
-// memtables/levels/SSTables, and the raw files on disk — plus a small
-// embedded web UI to browse it all. Everything is fetched on demand and
-// read-only: it uses the same snapshot pinning as normal reads and never
-// touches the write path or the block cache.
+// The inspector: an optional HTTP server on each node that shows its internal
+// state and lets the UI drive the cluster. Reading state never disturbs the
+// data path. Writes take the same route as a gRPC client's.
 
 import (
 	"bytes"
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -25,14 +24,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ashuthe1/LakeStore/engine"
 	"github.com/ashuthe1/LakeStore/raft"
 )
 
-//go:embed ui/index.html
-var inspectorHTML []byte
+//go:embed ui
+var uiFiles embed.FS
 
-const debugMaxLogEntries = 200
-const debugValuePreview = 128
+const (
+	debugValuePreview = 128
+	debugStateOps     = 8  // operations shown per entry in /api/state
+	debugFileOps      = 50 // and in the log.bin viewer
+	debugFileEntries  = 2000
+	maxLoadOps        = 200000
+	maxFaultDelay     = 2 * time.Second
+)
 
 type debugOp struct {
 	Op             string `json:"op"`
@@ -43,24 +49,18 @@ type debugOp struct {
 }
 
 type debugLogEntry struct {
-	Index uint64    `json:"index"`
-	Term  uint64    `json:"term"`
-	Bytes int       `json:"bytes"`
-	Noop  bool      `json:"noop"`
-	Ops   []debugOp `json:"ops,omitempty"`
+	Index   uint64    `json:"index"`
+	Term    uint64    `json:"term"`
+	Bytes   int       `json:"bytes"`
+	Noop    bool      `json:"noop"`
+	OpCount int       `json:"op_count"`
+	Ops     []debugOp `json:"ops,omitempty"`
 }
 
 type debugFile struct {
 	Dir  string `json:"dir"`
 	Name string `json:"name"`
 	Size int64  `json:"size"`
-}
-
-type debugRaft struct {
-	// embeds raft.DebugInfo fields via json marshalling of the struct,
-	// with entries replaced by their decoded form.
-	Info          any             `json:"info"`
-	RecentEntries []debugLogEntry `json:"recent_entries"`
 }
 
 func previewString(b []byte) (string, bool) {
@@ -70,152 +70,146 @@ func previewString(b []byte) (string, bool) {
 	return string(b), false
 }
 
-func decodeEntryOps(data []byte) []debugOp {
+func decodeLogEntry(index, term uint64, data []byte, maxOps int) debugLogEntry {
+	e := debugLogEntry{Index: index, Term: term, Bytes: len(data), Noop: len(data) == 0}
 	cmds, err := DecodeCommands(data)
 	if err != nil {
-		return []debugOp{{Op: "UNPARSEABLE", Key: fmt.Sprintf("(%v)", err)}}
+		e.Ops = []debugOp{{Op: "UNPARSEABLE", Key: err.Error()}}
+		return e
 	}
-	ops := make([]debugOp, 0, len(cmds))
-	for _, c := range cmds {
-		op := debugOp{Key: string(c.Key)}
-		switch c.Op {
-		case OpPut:
+	e.OpCount = len(cmds)
+	for _, c := range cmds[:min(maxOps, len(cmds))] {
+		op := debugOp{Op: "DEL", Key: string(c.Key)}
+		if c.Op == OpPut {
 			op.Op = "PUT"
 			op.Value, op.ValueTruncated = previewString(c.Value)
 			op.ValueLen = len(c.Value)
-		case OpDelete:
-			op.Op = "DEL"
-		default:
-			op.Op = fmt.Sprintf("OP(%d)", c.Op)
 		}
-		ops = append(ops, op)
+		e.Ops = append(e.Ops, op)
 	}
-	return ops
+	return e
 }
 
 func listDir(root, label string) []debugFile {
 	var out []debugFile
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return out
-	}
+	entries, _ := os.ReadDir(root)
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
+		if info, err := e.Info(); err == nil && !e.IsDir() {
+			out = append(out, debugFile{Dir: label, Name: e.Name(), Size: info.Size()})
 		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		out = append(out, debugFile{Dir: label, Name: e.Name(), Size: info.Size()})
 	}
 	return out
 }
 
-// startDebugServer wires the handlers and serves cfg.DebugAddr.
-func (n *Node) startDebugServer() error {
-	mux := http.NewServeMux()
-
-	cors := func(h http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			// The UI on one node fetches state from all nodes (localhost
-			// debug ports), so allow cross-origin reads.
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			h(w, r)
+func guessDebugPeers(peers map[uint64]string) map[uint64]string {
+	out := make(map[uint64]string, len(peers))
+	for id, addr := range peers {
+		if host, port, err := net.SplitHostPort(addr); err == nil {
+			if p, err := strconv.Atoi(port); err == nil {
+				out[id] = net.JoinHostPort(host, strconv.Itoa(p+1000))
+			}
 		}
 	}
+	return out
+}
 
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(inspectorHTML)
-	})
-
-	mux.HandleFunc("/api/state", cors(func(w http.ResponseWriter, r *http.Request) {
-		info := n.rf.Debug(debugMaxLogEntries)
-		decoded := make([]debugLogEntry, 0, len(info.RecentEntries))
-		for _, e := range info.RecentEntries {
-			de := debugLogEntry{Index: e.Index, Term: e.Term, Bytes: len(e.Data)}
-			if len(e.Data) == 0 {
-				de.Noop = true
-			} else {
-				de.Ops = decodeEntryOps(e.Data)
-			}
-			decoded = append(decoded, de)
-		}
-		info.RecentEntries = nil // replaced by the decoded form
-
-		engineJSON, err := n.fsm.DebugEngineJSON()
-		if err != nil {
-			engineJSON = fmt.Sprintf(`{"error":%q}`, err.Error())
-		}
-
-		// Hint the UI where the other nodes' inspectors probably live
-		// (scripts use client port + 1000 by convention).
-		debugPeers := make(map[uint64]string, len(n.cfg.Peers))
-		for id, addr := range n.cfg.Peers {
-			if host, port, err := net.SplitHostPort(addr); err == nil {
-				if p, err := strconv.Atoi(port); err == nil {
-					debugPeers[id] = net.JoinHostPort(host, strconv.Itoa(p+1000))
-				}
-			}
-		}
-
-		resp := map[string]any{
-			"node_id":            n.cfg.ID,
-			"listen_addr":        n.cfg.ListenAddr,
-			"peers":              n.cfg.Peers,
-			"debug_peers_hint":   debugPeers,
-			"snapshot_threshold": n.cfg.SnapshotThreshold,
-			"raft":               info,
-			"raft_log_decoded":   decoded,
-			"engine":             json.RawMessage(engineJSON),
-			"disk": append(
-				listDir(filepath.Join(n.cfg.DataDir, "engine"), "engine"),
-				listDir(filepath.Join(n.cfg.DataDir, "raft"), "raft")...),
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-
-	mux.HandleFunc("/api/sst", cors(func(w http.ResponseWriter, r *http.Request) {
-		fileNum, err := strconv.ParseUint(r.URL.Query().Get("file"), 10, 64)
-		if err != nil {
-			http.Error(w, `{"error":"bad ?file= parameter"}`, http.StatusBadRequest)
-			return
-		}
-		out, err := n.fsm.DebugSSTableJSON(fileNum)
-		if err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(out))
-	}))
-
-	// Typed viewer for ANY file in the node's data directory: engine WALs,
-	// SSTables, MANIFEST, CURRENT, and the raft log/meta/snapshot files.
-	mux.HandleFunc("/api/file", cors(n.handleFileDump))
-
-	// Single operations and a bulk load generator. These run through the
-	// node's NORMAL propose/apply pipeline — exactly what a gRPC client
-	// triggers — so what you observe is real behavior. They exist only on
-	// this optional localhost debug listener.
-	mux.HandleFunc("/api/op", cors(n.handleDebugOp))
-	mux.HandleFunc("/api/load", cors(n.handleDebugLoad))
-
-	listener, err := net.Listen("tcp", n.cfg.DebugAddr)
+func (n *Node) startDebugServer(addr string) error {
+	ui, err := fs.Sub(uiFiles, "ui")
 	if err != nil {
-		return fmt.Errorf("debug listen %s: %w", n.cfg.DebugAddr, err)
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /", http.FileServerFS(ui))
+	mux.HandleFunc("GET /api/state", n.handleState)
+	mux.HandleFunc("GET /api/explain", n.handleExplain)
+	mux.HandleFunc("GET /api/sst", n.handleSSTable)
+	mux.HandleFunc("GET /api/file", n.handleFileDump)
+	mux.HandleFunc("POST /api/op", n.handleDebugOp)
+	mux.HandleFunc("POST /api/load", n.handleDebugLoad)
+	mux.HandleFunc("POST /api/fault", n.handleFault)
+
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("debug listen: %w", err)
 	}
 	n.debugListener = listener
-	n.debugSrv = &http.Server{Handler: mux}
+	n.debugSrv = &http.Server{Handler: n.guard(mux), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := n.debugSrv.Serve(listener); err != nil && err != http.ErrServerClosed {
-			n.logger.Printf("node %d: debug server: %v", n.cfg.ID, err)
+			n.logger.Printf("debug server: %v", err)
 		}
 	}()
-	n.logger.Printf("node %d: inspector UI on http://%s", n.cfg.ID, listener.Addr())
+	n.logger.Printf("inspector on http://%s", listener.Addr())
 	return nil
+}
+
+func (n *Node) stopDebugServer() {
+	if n.debugSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if n.debugSrv.Shutdown(ctx) != nil {
+			n.debugSrv.Close()
+		}
+	}
+}
+
+// DebugAddr returns the inspector's address, or "" if it is off.
+func (n *Node) DebugAddr() string {
+	if n.debugListener == nil {
+		return ""
+	}
+	return n.debugListener.Addr().String()
+}
+
+func isLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
+// guard keeps other websites the user visits from driving the inspector.
+// Browsers may call it from the page of any node in the cluster and nowhere
+// else, and a domain name that merely resolves here isn't accepted as a host.
+func (n *Node) guard(next http.Handler) http.Handler {
+	configured, _, _ := net.SplitHostPort(n.cfg.DebugAddr)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = r.Host
+		}
+		if net.ParseIP(host) == nil && host != "localhost" && host != configured {
+			writeError(w, http.StatusForbidden, "unexpected Host header")
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if !n.allowedOrigin(origin, r.Host) {
+				writeError(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (n *Node) allowedOrigin(origin, self string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Host == self {
+		return true
+	}
+	for _, peer := range n.cfg.DebugPeers {
+		host, port, err := net.SplitHostPort(peer)
+		if err != nil {
+			continue
+		}
+		if port == u.Port() && (host == u.Hostname() || (isLoopback(host) && isLoopback(u.Hostname()))) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -224,252 +218,319 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-// handleFileDump decodes one on-disk file by type. Everything is opened
-// read-only; SSTable/WAL decoding happens inside the engine's debug paths.
-func (n *Node) handleFileDump(w http.ResponseWriter, r *http.Request) {
-	dir := r.URL.Query().Get("dir")
-	name := r.URL.Query().Get("name")
-	if strings.ContainsAny(name, "/\\") || name == "" || (dir != "engine" && dir != "raft") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad dir/name"})
-		return
-	}
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
 
-	fail := func(err error) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-	}
-	rawJSON := func(kind, payload string, err error) {
-		if err != nil {
-			fail(err)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"kind":%q,"data":%s}`, kind, payload)
-	}
-
+// writeOpError maps a failed operation to a response. Not being the leader is
+// a 409 that says where to go instead.
+func (n *Node) writeOpError(w http.ResponseWriter, err error) {
+	var invalid invalidError
 	switch {
-	case dir == "engine" && strings.HasSuffix(name, ".ldb"):
-		num, err := strconv.ParseUint(strings.TrimSuffix(name, ".ldb"), 10, 64)
-		if err != nil {
-			fail(err)
-			return
-		}
-		out, err := n.fsm.DebugSSTableJSON(num)
-		rawJSON("sstable", out, err)
-
-	case dir == "engine" && strings.HasSuffix(name, ".log"):
-		num, err := strconv.ParseUint(strings.TrimSuffix(name, ".log"), 10, 64)
-		if err != nil {
-			fail(err)
-			return
-		}
-		out, err := n.fsm.DebugWALJSON(num)
-		rawJSON("wal", out, err)
-
-	case dir == "engine" && strings.HasPrefix(name, "MANIFEST-"):
-		num, err := strconv.ParseUint(strings.TrimPrefix(name, "MANIFEST-"), 10, 64)
-		if err != nil {
-			fail(err)
-			return
-		}
-		out, err := n.fsm.DebugManifestJSON(num)
-		rawJSON("manifest", out, err)
-
-	case dir == "engine" && name == "CURRENT":
-		content, err := os.ReadFile(filepath.Join(n.cfg.DataDir, "engine", "CURRENT"))
-		if err != nil {
-			fail(err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"kind": "current",
-			"data": map[string]string{"content": strings.TrimSpace(string(content))}})
-
-	case dir == "raft" && name == "meta.bin":
-		meta, err := raft.ReadMetaFile(filepath.Join(n.cfg.DataDir, "raft", "meta.bin"))
-		if err != nil {
-			fail(err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"kind": "raft_meta", "data": map[string]uint64{
-			"term": meta.Term, "voted_for": meta.VotedFor,
-			"snapshot_index": meta.SnapshotIndex, "snapshot_term": meta.SnapshotTerm,
-		}})
-
-	case dir == "raft" && name == "log.bin":
-		entries, err := raft.ReadLogFile(filepath.Join(n.cfg.DataDir, "raft", "log.bin"))
-		if err != nil {
-			fail(err)
-			return
-		}
-		const cap = 2000
-		start := 0
-		if len(entries) > cap {
-			start = len(entries) - cap
-		}
-		decoded := make([]debugLogEntry, 0, len(entries)-start)
-		for _, e := range entries[start:] {
-			de := debugLogEntry{Index: e.Index, Term: e.Term, Bytes: len(e.Data)}
-			if len(e.Data) == 0 {
-				de.Noop = true
-			} else {
-				de.Ops = decodeEntryOps(e.Data)
-			}
-			decoded = append(decoded, de)
-		}
-		writeJSON(w, 200, map[string]any{"kind": "raft_log", "data": map[string]any{
-			"entry_count": len(entries), "entries_capped": len(entries) > cap,
-			"entries": decoded,
-		}})
-
-	case dir == "raft" && name == "snapshot.bin":
-		data, err := os.ReadFile(filepath.Join(n.cfg.DataDir, "raft", "snapshot.bin"))
-		if err != nil {
-			fail(err)
-			return
-		}
-		summary, err := DecodeSnapshotForDebug(data, 200)
-		if err != nil {
-			fail(err)
-			return
-		}
-		summary["total_bytes"] = len(data)
-		writeJSON(w, 200, map[string]any{"kind": "raft_snapshot", "data": summary})
-
+	case errors.Is(err, errNotLeader):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": err.Error(), "leader_debug": n.cfg.DebugPeers[n.rf.LeaderID()]})
+	case errors.As(err, &invalid):
+		writeError(w, http.StatusBadRequest, err.Error())
 	default:
-		writeJSON(w, http.StatusBadRequest,
-			map[string]string{"error": "no viewer for this file type: " + name})
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	}
 }
 
-// leaderDebugHint maps the current leader to its likely inspector address.
-func (n *Node) leaderDebugHint() string {
-	id, addr := n.leaderHint()
-	if id == 0 || addr == "" {
-		return ""
+func queryInt(r *http.Request, name string, def, limit int) int {
+	v, err := strconv.Atoi(r.URL.Query().Get(name))
+	if err != nil || v < 0 {
+		return def
 	}
-	host, port, err := net.SplitHostPort(addr)
+	return min(v, limit)
+}
+
+func (n *Node) handleState(w http.ResponseWriter, r *http.Request) {
+	entries := queryInt(r, "entries", 200, 2000)
+	since, _ := strconv.ParseUint(r.URL.Query().Get("since"), 10, 64)
+
+	info := n.rf.Debug(queryInt(r, "log", 200, 1000))
+	decoded := make([]debugLogEntry, 0, len(info.RecentEntries))
+	for _, e := range info.RecentEntries {
+		decoded = append(decoded, decodeLogEntry(e.Index, e.Term, e.Data, debugStateOps))
+	}
+	info.RecentEntries = nil
+
+	engineJSON, err := n.fsm.debug(func(db *engine.DB) (string, error) { return db.DebugJSON(entries) })
 	if err != nil {
-		return ""
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
 	}
-	p, err := strconv.Atoi(port)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":            n.cfg.ID,
+		"listen_addr":        n.cfg.ListenAddr,
+		"peers":              n.cfg.Peers,
+		"debug_peers_hint":   n.cfg.DebugPeers,
+		"snapshot_threshold": n.cfg.SnapshotThreshold,
+		"started":            n.started.UnixMilli(),
+		"now":                time.Now().UnixMilli(),
+		"fsm_applied":        n.fsm.LastApplied(),
+		"fault": map[string]any{
+			"isolated": n.faults.isolated.Load(),
+			"delay_ms": time.Duration(n.faults.delay.Load()).Milliseconds(),
+		},
+		"raft":             info,
+		"raft_log_decoded": decoded,
+		"engine":           json.RawMessage(engineJSON),
+		"events":           n.history.since(since),
+		"disk": append(
+			listDir(filepath.Join(n.cfg.DataDir, "engine"), "engine"),
+			listDir(filepath.Join(n.cfg.DataDir, "raft"), "raft")...),
+	})
+}
+
+func (n *Node) explain(key []byte) (json.RawMessage, error) {
+	out, err := n.fsm.debug(func(db *engine.DB) (string, error) { return db.DebugGetJSON(key) })
+	return json.RawMessage(out), err
+}
+
+func (n *Node) handleExplain(w http.ResponseWriter, r *http.Request) {
+	out, err := n.explain([]byte(r.URL.Query().Get("key")))
 	if err != nil {
-		return ""
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
 	}
-	return net.JoinHostPort(host, strconv.Itoa(p+1000))
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (n *Node) handleSSTable(w http.ResponseWriter, r *http.Request) {
+	num, err := strconv.ParseUint(r.URL.Query().Get("file"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad ?file= parameter")
+		return
+	}
+	out, err := n.fsm.debug(func(db *engine.DB) (string, error) { return db.DebugSSTableJSON(num) })
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, json.RawMessage(out))
+}
+
+func (n *Node) handleFileDump(w http.ResponseWriter, r *http.Request) {
+	dir, name := r.URL.Query().Get("dir"), r.URL.Query().Get("name")
+	if name == "" || strings.ContainsAny(name, "/\\") || (dir != "engine" && dir != "raft") {
+		writeError(w, http.StatusBadRequest, "bad dir/name")
+		return
+	}
+	kind, data, err := n.decodeFile(dir, name)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"kind": kind, "data": data})
+}
+
+func (n *Node) decodeFile(dir, name string) (kind string, data any, err error) {
+	path := filepath.Join(n.cfg.DataDir, dir, name)
+	if dir == "raft" {
+		return decodeRaftFile(path, name)
+	}
+
+	numbered := func(num string, decode func(*engine.DB, uint64) (string, error)) (json.RawMessage, error) {
+		v, err := strconv.ParseUint(num, 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		out, err := n.fsm.debug(func(db *engine.DB) (string, error) { return decode(db, v) })
+		return json.RawMessage(out), err
+	}
+	if num, ok := strings.CutSuffix(name, ".ldb"); ok {
+		data, err = numbered(num, (*engine.DB).DebugSSTableJSON)
+		return "sstable", data, err
+	}
+	if num, ok := strings.CutSuffix(name, ".log"); ok {
+		data, err = numbered(num, (*engine.DB).DebugWALJSON)
+		return "wal", data, err
+	}
+	if num, ok := strings.CutPrefix(name, "MANIFEST-"); ok {
+		data, err = numbered(num, (*engine.DB).DebugManifestJSON)
+		return "manifest", data, err
+	}
+	switch name {
+	case "CURRENT":
+		content, err := os.ReadFile(path)
+		return "current", map[string]string{"content": strings.TrimSpace(string(content))}, err
+	case "LOCK":
+		return "lock", map[string]string{}, nil
+	}
+	return "", nil, fmt.Errorf("no viewer for %s", name)
+}
+
+func decodeRaftFile(path, name string) (kind string, data any, err error) {
+	switch name {
+	case "meta.bin":
+		meta, err := raft.ReadMetaFile(path)
+		return "raft_meta", map[string]uint64{
+			"term": meta.Term, "voted_for": meta.VotedFor,
+			"snapshot_index": meta.SnapshotIndex, "snapshot_term": meta.SnapshotTerm,
+		}, err
+
+	case "log.bin":
+		entries, err := raft.ReadLogFile(path)
+		if err != nil {
+			return "", nil, err
+		}
+		decoded := []debugLogEntry{}
+		for _, e := range entries[max(0, len(entries)-debugFileEntries):] {
+			decoded = append(decoded, decodeLogEntry(e.Index, e.Term, e.Data, debugFileOps))
+		}
+		return "raft_log", map[string]any{
+			"entry_count":    len(entries),
+			"entries_capped": len(entries) > debugFileEntries,
+			"entries":        decoded,
+		}, nil
+
+	case "snapshot.bin":
+		_, raw, err := raft.ReadSnapshotFile(path)
+		if err != nil {
+			return "", nil, err
+		}
+		if raw == nil {
+			return "", nil, os.ErrNotExist
+		}
+		summary, err := DecodeSnapshotForDebug(raw, 200)
+		if err != nil {
+			return "", nil, err
+		}
+		summary["total_bytes"] = len(raw)
+		return "raft_snapshot", summary, nil
+	}
+	return "", nil, fmt.Errorf("no viewer for %s", name)
 }
 
 func (n *Node) handleDebugOp(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
+	var req struct{ Op, Key, Value string }
+	body := http.MaxBytesReader(w, r.Body, 2*maxValueSize)
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "need {op, key, value?}")
 		return
 	}
-	var req struct {
-		Op    string `json:"op"`
-		Key   string `json:"key"`
-		Value string `json:"value"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "need {op, key, value?}"})
-		return
-	}
-
-	notLeader := func() {
-		writeJSON(w, http.StatusConflict, map[string]string{
-			"error": "not the leader", "leader_debug": n.leaderDebugHint()})
-	}
+	key := []byte(req.Key)
 
 	switch req.Op {
-	case "put":
-		err := n.propose(Command{Op: OpPut, Key: []byte(req.Key), Value: []byte(req.Value)})
-		if errors.Is(err, errNotLeader) {
-			notLeader()
+	case "put", "del":
+		cmd := Command{Op: OpDelete, Key: key}
+		if req.Op == "put" {
+			cmd = Command{Op: OpPut, Key: key, Value: []byte(req.Value)}
+		}
+		trace := &opTrace{start: time.Now()}
+		if err := n.proposeTraced(cmd, trace); err != nil {
+			n.writeOpError(w, err)
 			return
 		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true})
-	case "del":
-		err := n.propose(Command{Op: OpDelete, Key: []byte(req.Key)})
-		if errors.Is(err, errNotLeader) {
-			notLeader()
-			return
-		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": n.cfg.ID, "trace": n.finishTrace(trace)})
+
 	case "get":
-		if err := n.linearizableRead(); err != nil {
-			if errors.Is(err, errNotLeader) {
-				notLeader()
-				return
-			}
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		if err := validateKey(key); err != nil {
+			n.writeOpError(w, err)
 			return
 		}
-		val, found, err := n.fsm.Get([]byte(req.Key))
+		start := time.Now()
+		if err := n.readBarrier(r.Context()); err != nil {
+			n.writeOpError(w, err)
+			return
+		}
+		confirmed := time.Now()
+		val, found, err := n.fsm.Get(key)
+		done := time.Now()
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			n.writeOpError(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"ok": true, "found": found, "value": string(val)})
+		path, err := n.explain(key)
+		if err != nil {
+			n.writeOpError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "node": n.cfg.ID, "found": found, "value": string(val), "path": path,
+			"trace": traceReport{Steps: []traceStep{
+				{Name: "received"},
+				{Name: "leadership_confirmed", Us: confirmed.Sub(start).Microseconds()},
+				{Name: "engine_read", Us: done.Sub(start).Microseconds()},
+			}},
+		})
+
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "op must be put/get/del"})
+		writeError(w, http.StatusBadRequest, "op must be put, get or del")
 	}
 }
 
-// handleDebugLoad generates N random-key PUTs through the normal proposal
-// pipeline so flushes and compactions can be watched happening.
-func (n *Node) handleDebugLoad(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
-		return
+// finishTrace gives the slower followers a moment to acknowledge as well, so
+// the trace shows the whole cluster and not only the majority.
+func (n *Node) finishTrace(t *opTrace) traceReport {
+	for deadline := time.Now().Add(150 * time.Millisecond); time.Now().Before(deadline); {
+		waiting := false
+		for _, p := range n.rf.Debug(0).PeerProgress {
+			waiting = waiting || (p.Reachable && p.MatchIndex < t.index)
+		}
+		if !waiting {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	return t.report(n.history.progressSince(t.start))
+}
+
+// handleDebugLoad writes n keys through the normal pipeline. With key_space
+// set they are drawn from that many keys, so later writes shadow earlier ones
+// and compaction has something to drop.
+func (n *Node) handleDebugLoad(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		N         int `json:"n"`
 		ValueSize int `json:"value_size"`
+		KeySpace  int `json:"key_space"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "need {n, value_size?}"})
+		writeError(w, http.StatusBadRequest, "need {n, value_size?, key_space?}")
 		return
 	}
-	if req.N <= 0 || req.N > 200000 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "n must be 1..200000"})
+	if req.N <= 0 || req.N > maxLoadOps {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("n must be 1..%d", maxLoadOps))
 		return
 	}
 	if req.ValueSize <= 0 {
 		req.ValueSize = 100
 	}
-	if req.ValueSize > 4096 {
-		req.ValueSize = 4096
-	}
-	if _, isLeader := n.rf.GetState(); !isLeader {
-		writeJSON(w, http.StatusConflict, map[string]string{
-			"error": "not the leader", "leader_debug": n.leaderDebugHint()})
+	value := bytes.Repeat([]byte("x"), min(req.ValueSize, 4096))
+	if !n.IsLeader() {
+		n.writeOpError(w, errNotLeader)
 		return
 	}
 
-	value := bytes.Repeat([]byte("x"), req.ValueSize)
-	seed := mrand.Uint64()
+	run := mrand.Uint32()
 	start := time.Now()
+	n.history.record("load", 0, fmt.Sprintf("%d writes of %d bytes", req.N, len(value)))
 
 	var wg sync.WaitGroup
-	var failed atomic.Int64
-	work := make(chan int, req.N)
-	for i := 0; i < req.N; i++ {
-		work <- i
-	}
-	close(work)
-	for wkr := 0; wkr < 16; wkr++ {
+	var next, done, failed atomic.Int64
+	for range min(64, req.N) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := range work {
-				key := fmt.Sprintf("load_%08x_%06d", seed&0xFFFFFFFF, i)
-				if err := n.propose(Command{Op: OpPut, Key: []byte(key), Value: value}); err != nil {
+			for r.Context().Err() == nil {
+				i := next.Add(1)
+				if i > int64(req.N) {
+					return
+				}
+				key := fmt.Sprintf("load_%08x_%06d", run, i)
+				if req.KeySpace > 0 {
+					key = fmt.Sprintf("hot_%06d", mrand.IntN(req.KeySpace))
+				}
+				err := n.propose(Command{Op: OpPut, Key: []byte(key), Value: value})
+				if errors.Is(err, errNotLeader) || errors.Is(err, errShuttingDown) {
+					next.Store(int64(req.N))
+				}
+				if err != nil {
 					failed.Add(1)
+				} else {
+					done.Add(1)
 				}
 			}
 		}()
@@ -477,27 +538,37 @@ func (n *Node) handleDebugLoad(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 
 	elapsed := time.Since(start)
-	writeJSON(w, 200, map[string]any{
-		"ok":          true,
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          failed.Load() == 0,
 		"requested":   req.N,
+		"written":     done.Load(),
 		"failed":      failed.Load(),
 		"duration_ms": elapsed.Milliseconds(),
-		"ops_per_sec": int(float64(req.N-int(failed.Load())) / elapsed.Seconds()),
+		"ops_per_sec": int(float64(done.Load()) / elapsed.Seconds()),
 	})
 }
 
-func (n *Node) stopDebugServer() {
-	if n.debugSrv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		n.debugSrv.Shutdown(ctx)
+// handleFault cuts this node off from its peers or slows its Raft traffic
+// down. Clients can still reach it, like in a real partition between nodes.
+func (n *Node) handleFault(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Isolated bool  `json:"isolated"`
+		DelayMs  int64 `json:"delay_ms"`
 	}
-}
-
-// DebugAddr returns the inspector's actual address ("" if disabled).
-func (n *Node) DebugAddr() string {
-	if n.debugListener == nil {
-		return ""
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "need {isolated, delay_ms}")
+		return
 	}
-	return n.debugListener.Addr().String()
+	delay := min(max(0, time.Duration(req.DelayMs)*time.Millisecond), maxFaultDelay)
+	if n.faults.isolated.Swap(req.Isolated) != req.Isolated {
+		note := "network to the other nodes restored"
+		if req.Isolated {
+			note = "cut off from the other nodes"
+		}
+		n.history.record("fault", 0, note)
+	}
+	if n.faults.delay.Swap(int64(delay)) != int64(delay) {
+		n.history.record("fault", 0, fmt.Sprintf("raft messages delayed by %v", delay))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

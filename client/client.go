@@ -1,6 +1,9 @@
 // Package client is a leader-following Go client for a LakeStore cluster.
-// Writes and consistent reads are routed to the leader automatically; on
-// leadership changes the client re-discovers the leader and retries.
+//
+// Requests are retried through elections and node failures. A write whose
+// outcome was lost along the way is sent again, so it may be applied twice:
+// harmless on its own, but it can overwrite a write another client made in
+// between.
 package client
 
 import (
@@ -14,10 +17,10 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/ashuthe1/LakeStore/api/pb"
+	"github.com/ashuthe1/LakeStore/internal/rpc"
 )
 
 const (
@@ -58,7 +61,7 @@ func (c *Client) conn(addr string) (*grpc.ClientConn, error) {
 	if conn, ok := c.conns[addr]; ok {
 		return conn, nil
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := rpc.Dial(addr)
 	if err != nil {
 		return nil, err
 	}
@@ -74,26 +77,21 @@ func (c *Client) kv(addr string) (pb.KVClient, error) {
 	return pb.NewKVClient(conn), nil
 }
 
-// target returns the current best address to try.
+func (c *Client) randomNode() string { return c.addrs[rand.Intn(len(c.addrs))] }
+
 func (c *Client) target() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.leader != "" {
 		return c.leader
 	}
-	return c.addrs[rand.Intn(len(c.addrs))]
+	return c.randomNode()
 }
 
-func (c *Client) noteLeader(addr string) {
+func (c *Client) setLeader(addr string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.leader = addr
-	c.mu.Unlock()
-}
-
-func (c *Client) forgetLeader() {
-	c.mu.Lock()
-	c.leader = ""
-	c.mu.Unlock()
 }
 
 // parseLeaderHint extracts "leader_addr=..." from a not-leader error.
@@ -110,50 +108,76 @@ func parseLeaderHint(msg string) string {
 	return strings.TrimSpace(addr)
 }
 
-// do runs op against the leader, following redirects and retrying through
-// elections.
-func (c *Client) do(ctx context.Context, op func(ctx context.Context, kv pb.KVClient) error) error {
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type operation func(ctx context.Context, kv pb.KVClient) error
+
+func (c *Client) call(ctx context.Context, addr string, op operation) error {
+	kv, err := c.kv(addr)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	return op(ctx, kv)
+}
+
+// do runs op against the leader, following redirects and riding out elections.
+func (c *Client) do(ctx context.Context, op operation) error {
 	var lastErr error
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		addr := c.target()
-		kv, err := c.kv(addr)
-		if err != nil {
-			lastErr = err
-			c.forgetLeader()
-			time.Sleep(retryBackoff)
-			continue
-		}
-
-		opCtx, cancel := context.WithTimeout(ctx, requestTimeout)
-		err = op(opCtx, kv)
-		cancel()
-
+		err := c.call(ctx, addr, op)
 		if err == nil {
-			c.noteLeader(addr)
+			c.setLeader(addr)
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		lastErr = err
 
-		st, ok := status.FromError(err)
-		if ok && st.Code() == codes.FailedPrecondition {
-			// Not the leader: follow the hint if present.
-			if hint := parseLeaderHint(st.Message()); hint != "" {
-				c.noteLeader(hint)
-			} else {
-				c.forgetLeader()
+		backoff := retryBackoff
+		switch st := status.Convert(err); st.Code() {
+		case codes.FailedPrecondition:
+			hint := parseLeaderHint(st.Message())
+			c.setLeader(hint)
+			if hint != "" {
+				backoff /= 5
 			}
-			time.Sleep(retryBackoff / 5)
-			continue
+		case codes.Unavailable, codes.DeadlineExceeded:
+			c.setLeader("")
+		default:
+			return err
 		}
-		if ok && (st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded) {
-			// Node down or election in progress: try another node.
-			c.forgetLeader()
-			time.Sleep(retryBackoff)
-			continue
+		if err := sleep(ctx, backoff); err != nil {
+			return err
 		}
-		return err // real error (InvalidArgument etc.)
 	}
 	return fmt.Errorf("cluster unavailable after %d attempts: %w", maxRetries, lastErr)
+}
+
+// doAny runs op against whichever node answers first, in random order.
+func (c *Client) doAny(ctx context.Context, op operation) error {
+	var lastErr error
+	for _, i := range rand.Perm(len(c.addrs)) {
+		if lastErr = c.call(ctx, c.addrs[i], op); lastErr == nil {
+			return nil
+		}
+		if code := status.Code(lastErr); code != codes.Unavailable && code != codes.DeadlineExceeded {
+			return lastErr
+		}
+	}
+	return lastErr
 }
 
 // Put writes a key-value pair (replicated, durable on commit).
@@ -175,12 +199,12 @@ func (c *Client) Delete(ctx context.Context, key []byte) error {
 // ErrNotFound is returned by Get for missing keys.
 var ErrNotFound = errors.New("key not found")
 
-// Get reads a key from the leader (consistent read).
+// Get is a linearizable read.
 func (c *Client) Get(ctx context.Context, key []byte) ([]byte, error) {
 	return c.get(ctx, key, false)
 }
 
-// GetStale reads from any reachable node without the leader barrier.
+// GetStale reads one node's local state, which may lag behind.
 func (c *Client) GetStale(ctx context.Context, key []byte) ([]byte, error) {
 	return c.get(ctx, key, true)
 }
@@ -188,7 +212,11 @@ func (c *Client) GetStale(ctx context.Context, key []byte) ([]byte, error) {
 func (c *Client) get(ctx context.Context, key []byte, stale bool) ([]byte, error) {
 	var out []byte
 	var found bool
-	err := c.do(ctx, func(ctx context.Context, kv pb.KVClient) error {
+	run := c.do
+	if stale {
+		run = c.doAny
+	}
+	err := run(ctx, func(ctx context.Context, kv pb.KVClient) error {
 		resp, err := kv.Get(ctx, &pb.GetRequest{Key: key, AllowStale: stale})
 		if err != nil {
 			return err
@@ -206,21 +234,29 @@ func (c *Client) get(ctx context.Context, key []byte, stale bool) ([]byte, error
 	return out, nil
 }
 
-// Scan returns up to limit pairs starting at startKey, in key order.
+// Scan returns up to limit pairs from startKey on in key order, or all of them
+// if limit <= 0. Large results take several requests, each linearizable on its
+// own, so writes in between can show up in the later part.
 func (c *Client) Scan(ctx context.Context, startKey []byte, limit int) ([][2][]byte, error) {
 	var out [][2][]byte
-	err := c.do(ctx, func(ctx context.Context, kv pb.KVClient) error {
-		resp, err := kv.Scan(ctx, &pb.ScanRequest{StartKey: startKey, Limit: uint32(limit)})
-		if err != nil {
+	for {
+		var resp *pb.ScanResponse
+		err := c.do(ctx, func(ctx context.Context, kv pb.KVClient) (err error) {
+			resp, err = kv.Scan(ctx, &pb.ScanRequest{StartKey: startKey, Limit: uint32(max(0, limit-len(out)))})
 			return err
+		})
+		if err != nil {
+			return nil, err
 		}
-		out = out[:0]
 		for _, p := range resp.Pairs {
 			out = append(out, [2][]byte{p.Key, p.Value})
 		}
-		return nil
-	})
-	return out, err
+		if !resp.More || len(resp.Pairs) == 0 {
+			return out, nil
+		}
+		last := out[len(out)-1][0]
+		startKey = append(append([]byte(nil), last...), 0)
+	}
 }
 
 // Status queries one specific node (not leader-routed).

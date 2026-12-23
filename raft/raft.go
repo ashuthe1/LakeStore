@@ -1,15 +1,17 @@
-// Package raft implements the Raft consensus algorithm from scratch:
-// leader election, log replication, persistence, and snapshot-based log
-// compaction, as described in "In Search of an Understandable Consensus
-// Algorithm" (Ongaro & Ousterhout, 2014).
+// Package raft implements the Raft consensus algorithm from scratch: leader
+// election with PreVote, log replication, persistence, snapshot-based log
+// compaction and linearizable reads, following "In Search of an
+// Understandable Consensus Algorithm" (Ongaro & Ousterhout, 2014) and
+// Ongaro's thesis.
 //
-// The design follows the paper's Figure 2 closely. A Raft node is driven by
-// three long-running goroutines: the ticker (election timeouts and heartbeat
-// scheduling), the replicators (one per peer, condition-variable driven), and
-// the applier (delivers committed entries to the state machine in order).
+// One mutex guards the whole node. The goroutines around it are the ticker
+// (election timeouts, heartbeats, quorum checks), one replicator per peer, and
+// the applier, which is the only sender on the apply channel.
 package raft
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -17,13 +19,13 @@ import (
 	"time"
 )
 
-// State of a Raft node.
 type State int
 
 const (
 	Follower State = iota
 	Candidate
 	Leader
+	PreCandidate // asking whether an election could be won, term untouched
 )
 
 func (s State) String() string {
@@ -34,6 +36,8 @@ func (s State) String() string {
 		return "Candidate"
 	case Leader:
 		return "Leader"
+	case PreCandidate:
+		return "PreCandidate"
 	}
 	return "Unknown"
 }
@@ -44,38 +48,43 @@ const (
 	electionTimeoutMax = 500 * time.Millisecond
 	heartbeatInterval  = 75 * time.Millisecond
 	tickInterval       = 20 * time.Millisecond
+
+	// A leader that hasn't heard from a majority for this long steps down.
+	quorumTimeout = 2 * electionTimeoutMax
+
+	maxAppendEntries = 1024
+	maxAppendBytes   = 1 << 20
+	maxApplyWindow   = 1024
 )
 
-// Entry is a single Raft log entry.
+var ErrNotLeader = errors.New("raft: not the leader")
+
 type Entry struct {
 	Index uint64
 	Term  uint64
 	Data  []byte
 }
 
-// ApplyMsg is delivered on the apply channel for every committed log entry,
-// and for installed snapshots.
+// ApplyMsg delivers either a committed entry or a snapshot the state machine
+// must reset itself to. Messages arrive in strict log order.
 type ApplyMsg struct {
-	// Command delivery
 	CommandValid bool
 	Command      []byte
 	CommandIndex uint64
 	CommandTerm  uint64
 
-	// Snapshot delivery (the state machine must reset itself to this state)
 	SnapshotValid bool
 	Snapshot      []byte
 	SnapshotIndex uint64
 	SnapshotTerm  uint64
 }
 
-// --- RPC argument/reply types ---
-
 type RequestVoteArgs struct {
 	Term         uint64
 	CandidateID  uint64
 	LastLogIndex uint64
 	LastLogTerm  uint64
+	PreVote      bool
 }
 
 type RequestVoteReply struct {
@@ -95,9 +104,10 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term    uint64
 	Success bool
-	// Fast conflict backtracking (§5.3 optimization)
-	ConflictTerm  uint64 // term of the conflicting entry, 0 if log too short
-	ConflictIndex uint64 // first index with ConflictTerm, or len(log) if short
+	// Fast conflict backtracking (§5.3): the conflicting term and its first
+	// index, or term 0 and the index after the log's end if it is too short.
+	ConflictTerm  uint64
+	ConflictIndex uint64
 }
 
 type InstallSnapshotArgs struct {
@@ -112,72 +122,146 @@ type InstallSnapshotReply struct {
 	Term uint64
 }
 
-// Transport sends RPCs to peers. Implementations: the in-memory test
-// transport (with partitions and message loss) and the gRPC transport.
+// Transport sends RPCs to peers.
 type Transport interface {
 	RequestVote(peer uint64, args *RequestVoteArgs) (*RequestVoteReply, error)
 	AppendEntries(peer uint64, args *AppendEntriesArgs) (*AppendEntriesReply, error)
 	InstallSnapshot(peer uint64, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
 }
 
+// Event types reported to an observer.
+const (
+	EventPreVote           = "pre_vote"
+	EventElection          = "election"
+	EventVoteGranted       = "vote_granted"
+	EventVoteReceived      = "vote_received"
+	EventLeader            = "leader"
+	EventStepDown          = "step_down"
+	EventFollowing         = "following"
+	EventTruncate          = "truncate"
+	EventSnapshot          = "snapshot"
+	EventSnapshotSent      = "snapshot_sent"
+	EventSnapshotInstalled = "snapshot_installed"
+	EventPeerDown          = "peer_down"
+	EventPeerUp            = "peer_up"
+
+	EventAppended = "appended" // Index is durable on this node
+	EventAcked    = "acked"    // Peer stores everything through Index
+	EventCommit   = "commit"   // everything through Index is committed
+)
+
+type Event struct {
+	Time  time.Time `json:"time"`
+	Type  string    `json:"type"`
+	Term  uint64    `json:"term"`
+	Index uint64    `json:"index,omitempty"`
+	Peer  uint64    `json:"peer,omitempty"`
+	Note  string    `json:"note,omitempty"`
+}
+
+type Option func(*Raft)
+
+// WithTrailingLogs keeps n entries in the log below each snapshot, so that
+// followers slightly behind catch up from the log instead of a full snapshot.
+func WithTrailingLogs(n uint64) Option {
+	return func(rf *Raft) { rf.trailing = n }
+}
+
+// WithObserver calls fn for every Event. It runs with the node's lock held:
+// fn must be quick and must not call back into Raft.
+func WithObserver(fn func(Event)) Option {
+	return func(rf *Raft) { rf.observer = fn }
+}
+
+// peerState is what a leader tracks about one follower.
+type peerState struct {
+	next  uint64
+	match uint64
+
+	sentCommit   uint64 // commit index the peer has been told about
+	ackedRead    uint64 // latest readSeq the peer confirmed our leadership for
+	lastContact  time.Time
+	heartbeatDue bool
+	paused       bool // last RPC failed; only heartbeats go out until one succeeds
+	snapshotting bool
+
+	cond *sync.Cond
+}
+
+type readRequest struct {
+	seq   uint64
+	index uint64
+	err   error
+	done  chan struct{}
+}
+
 // Raft is a single consensus node.
 type Raft struct {
 	mu        sync.Mutex
+	snapMu    sync.Mutex // serializes snapshot writes; taken before mu
 	id        uint64
-	peers     []uint64 // all node IDs including self
+	ids       []uint64 // every node including self
 	transport Transport
 	storage   Storage
+	trailing  uint64
+	observer  func(Event)
 
-	// Persistent state (updated on stable storage before responding to RPCs)
+	// Persistent
 	currentTerm uint64
-	votedFor    uint64 // 0 = none (node IDs must be >= 1)
+	votedFor    uint64 // 0 = none
 	log         []Entry
 
-	// Snapshot bookkeeping: log entries <= lastSnapshotIndex are compacted.
-	lastSnapshotIndex uint64
-	lastSnapshotTerm  uint64
+	// The log holds the entries after baseIndex; the rest is compacted. The
+	// stored snapshot covers at least baseIndex.
+	baseIndex uint64
+	baseTerm  uint64
+	snapshot  SnapshotMeta
 
-	// Volatile state
-	state       State
-	commitIndex uint64
-	lastApplied uint64
-	leaderID    uint64 // last known leader (for client redirection)
+	state         State
+	commitIndex   uint64
+	lastApplied   uint64
+	leaderID      uint64 // 0 = unknown
+	leaderContact time.Time
 
-	// Leader volatile state
-	nextIndex  map[uint64]uint64
-	matchIndex map[uint64]uint64
+	peers   map[uint64]*peerState
+	readSeq uint64
+	reads   []*readRequest
 
-	// Coordination
 	electionDeadline time.Time
 	lastHeartbeat    time.Time
-	replicateCond    map[uint64]*sync.Cond // per-peer replication signal
 	applyCond        *sync.Cond
 	applyCh          chan ApplyMsg
+	pendingSnapshot  *ApplyMsg
 	killed           bool
+	done             chan struct{}
 }
 
-// New creates a Raft node. IDs must be >= 1. The caller must consume applyCh
-// promptly; delivery is in strict log order.
-func New(id uint64, peers []uint64, transport Transport, storage Storage, applyCh chan ApplyMsg) (*Raft, error) {
+// New starts a node. IDs must be >= 1 and ids must include id. The caller has
+// to keep consuming applyCh.
+func New(id uint64, ids []uint64, transport Transport, storage Storage, applyCh chan ApplyMsg, opts ...Option) (*Raft, error) {
 	if id == 0 {
 		return nil, fmt.Errorf("raft: node IDs must be >= 1")
 	}
 	rf := &Raft{
-		id:         id,
-		peers:      append([]uint64(nil), peers...),
-		transport:  transport,
-		storage:    storage,
-		state:      Follower,
-		nextIndex:  make(map[uint64]uint64),
-		matchIndex: make(map[uint64]uint64),
-		applyCh:    applyCh,
+		id:        id,
+		ids:       append([]uint64(nil), ids...),
+		transport: transport,
+		storage:   storage,
+		peers:     make(map[uint64]*peerState),
+		applyCh:   applyCh,
+		done:      make(chan struct{}),
+	}
+	for _, opt := range opts {
+		opt(rf)
 	}
 	rf.applyCond = sync.NewCond(&rf.mu)
-	rf.replicateCond = make(map[uint64]*sync.Cond)
-	for _, p := range rf.peers {
+	for _, p := range rf.ids {
 		if p != rf.id {
-			rf.replicateCond[p] = sync.NewCond(&rf.mu)
+			rf.peers[p] = &peerState{cond: sync.NewCond(&rf.mu)}
 		}
+	}
+	if len(rf.peers) != len(rf.ids)-1 {
+		return nil, fmt.Errorf("raft: node %d must appear exactly once in %v", id, ids)
 	}
 
 	if err := rf.restore(); err != nil {
@@ -187,53 +271,51 @@ func New(id uint64, peers []uint64, transport Transport, storage Storage, applyC
 
 	go rf.ticker()
 	go rf.applier()
-	for _, p := range rf.peers {
-		if p != rf.id {
-			go rf.replicator(p)
-		}
+	for p := range rf.peers {
+		go rf.replicator(p)
 	}
 	return rf, nil
 }
 
-// Kill shuts the node down. Outstanding goroutines exit promptly.
+// Kill stops the node. Once it returns, the node no longer touches its
+// storage, except for a Snapshot call still in progress.
 func (rf *Raft) Kill() {
 	rf.mu.Lock()
-	rf.killed = true
-	rf.applyCond.Broadcast()
-	for _, c := range rf.replicateCond {
-		c.Broadcast()
-	}
-	rf.mu.Unlock()
-}
-
-func (rf *Raft) isKilled() bool {
-	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	return rf.killed
+	if rf.killed {
+		return
+	}
+	rf.killed = true
+	close(rf.done)
+	rf.failReads()
+	rf.applyCond.Broadcast()
+	for _, p := range rf.peers {
+		p.cond.Broadcast()
+	}
 }
 
-// --- Log index helpers (all called with mu held) ---
-// The in-memory log starts at lastSnapshotIndex+1. A sentinel is avoided by
-// translating logical indices to slice positions.
-
-func (rf *Raft) firstLogIndex() uint64 { return rf.lastSnapshotIndex + 1 }
-
-func (rf *Raft) lastLogIndex() uint64 {
-	return rf.lastSnapshotIndex + uint64(len(rf.log))
+func (rf *Raft) emit(typ string, index, peer uint64, note string) {
+	if rf.observer != nil {
+		rf.observer(Event{Time: time.Now(), Type: typ, Term: rf.currentTerm, Index: index, Peer: peer, Note: note})
+	}
 }
+
+// --- Log helpers. Everything below runs with mu held unless noted. ---
+
+func (rf *Raft) firstLogIndex() uint64 { return rf.baseIndex + 1 }
+func (rf *Raft) lastLogIndex() uint64  { return rf.baseIndex + uint64(len(rf.log)) }
 
 func (rf *Raft) lastLogTerm() uint64 {
 	if len(rf.log) == 0 {
-		return rf.lastSnapshotTerm
+		return rf.baseTerm
 	}
 	return rf.log[len(rf.log)-1].Term
 }
 
-// termAt returns the term of the entry at a logical index.
-// ok is false if the index has been compacted away or is beyond the log.
-func (rf *Raft) termAt(index uint64) (term uint64, ok bool) {
-	if index == rf.lastSnapshotIndex {
-		return rf.lastSnapshotTerm, true
+// termAt reports false if index is compacted away or past the end.
+func (rf *Raft) termAt(index uint64) (uint64, bool) {
+	if index == rf.baseIndex {
+		return rf.baseTerm, true
 	}
 	if index < rf.firstLogIndex() || index > rf.lastLogIndex() {
 		return 0, false
@@ -245,301 +327,451 @@ func (rf *Raft) entriesFrom(index uint64) []Entry {
 	if index > rf.lastLogIndex() {
 		return nil
 	}
-	src := rf.log[index-rf.firstLogIndex():]
-	out := make([]Entry, len(src))
-	copy(out, src)
-	return out
+	return append([]Entry(nil), rf.log[index-rf.firstLogIndex():]...)
 }
 
-// --- Persistence ---
-// The durable state is split for performance: small metadata (term, vote,
-// snapshot markers) is rewritten atomically when it changes, while the log
-// is an append-only file — appending an entry costs one fsync'd append, not
-// a full-state rewrite. Every persist call happens with mu held, BEFORE the
-// state change becomes visible via an RPC reply.
+// nextBatch returns the entries from index on that fit in one RPC.
+func (rf *Raft) nextBatch(index uint64) []Entry {
+	if index > rf.lastLogIndex() {
+		return nil
+	}
+	src := rf.log[index-rf.firstLogIndex():]
+	n, size := 0, 0
+	for n < len(src) && n < maxAppendEntries {
+		size += len(src[n].Data)
+		if n > 0 && size > maxAppendBytes {
+			break
+		}
+		n++
+	}
+	return append([]Entry(nil), src[:n]...)
+}
+
+// --- Persistence. A node that can't persist must stop, hence the panics. ---
 
 func (rf *Raft) persistMeta() {
 	err := rf.storage.SaveMeta(Meta{
 		Term:          rf.currentTerm,
 		VotedFor:      rf.votedFor,
-		SnapshotIndex: rf.lastSnapshotIndex,
-		SnapshotTerm:  rf.lastSnapshotTerm,
+		SnapshotIndex: rf.baseIndex,
+		SnapshotTerm:  rf.baseTerm,
 	})
 	if err != nil {
 		panic("raft: persist meta: " + err.Error())
 	}
 }
 
-func (rf *Raft) appendLogPersist(entries []Entry) {
+func (rf *Raft) persistAppend(entries []Entry) {
 	if err := rf.storage.AppendLog(entries); err != nil {
 		panic("raft: append log: " + err.Error())
 	}
 }
 
-func (rf *Raft) rewriteLogPersist() {
+func (rf *Raft) persistRewrite() {
 	if err := rf.storage.RewriteLog(rf.log); err != nil {
 		panic("raft: rewrite log: " + err.Error())
 	}
 }
 
 func (rf *Raft) restore() error {
-	meta, entries, err := rf.storage.Load()
+	meta, stored, err := rf.storage.Load()
+	if err != nil {
+		return err
+	}
+	snapMeta, _, err := rf.storage.ReadSnapshot()
 	if err != nil {
 		return err
 	}
 	rf.currentTerm = meta.Term
 	rf.votedFor = meta.VotedFor
-	rf.lastSnapshotIndex = meta.SnapshotIndex
-	rf.lastSnapshotTerm = meta.SnapshotTerm
+	rf.baseIndex = meta.SnapshotIndex
+	rf.baseTerm = meta.SnapshotTerm
+	rf.snapshot = snapMeta
+	if snapMeta.Index == 0 {
+		rf.snapshot = SnapshotMeta{Index: rf.baseIndex, Term: rf.baseTerm}
+	}
 
-	// Reconcile the log with the snapshot markers. A crash between the two
-	// writes can leave entries already covered by the snapshot (drop them)
-	// or a gap after it (drop the whole suffix; it re-replicates safely —
-	// everything at or below the snapshot index is committed data).
-	for len(entries) > 0 && entries[0].Index <= rf.lastSnapshotIndex {
+	// The markers and the log are separate files, so a crash between the two
+	// writes can leave entries the snapshot replaced: a prefix it covers, or a
+	// whole log that conflicts with it.
+	entries := stored
+	for len(entries) > 0 && entries[0].Index <= rf.baseIndex {
+		if entries[0].Index == rf.baseIndex && entries[0].Term != rf.baseTerm {
+			entries = nil
+			break
+		}
 		entries = entries[1:]
 	}
-	if len(entries) > 0 && entries[0].Index != rf.lastSnapshotIndex+1 {
-		entries = nil
+	for i, e := range entries {
+		if e.Index != rf.baseIndex+1+uint64(i) {
+			entries = entries[:i]
+			break
+		}
 	}
-	rf.log = entries
+	rf.log = append([]Entry(nil), entries...)
+	if len(entries) != len(stored) {
+		rf.persistRewrite()
+	}
 
-	// A snapshot is the floor of the state machine: nothing below it can be
-	// re-applied, and the applier starts from there.
-	rf.commitIndex = rf.lastSnapshotIndex
-	rf.lastApplied = rf.lastSnapshotIndex
+	rf.commitIndex = rf.baseIndex
+	rf.lastApplied = rf.baseIndex
 	return nil
 }
 
-// --- Public API ---
+// --- Client API (these take the lock themselves) ---
 
-// Start proposes a command. Returns (index, term, true) if this node is the
-// leader; the command is committed once a majority replicates it.
+// Start proposes a command and returns its index and term, or false if this
+// node isn't the leader. The entry is durable locally when Start returns, and
+// committed once a majority has it.
 func (rf *Raft) Start(command []byte) (uint64, uint64, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-
 	if rf.state != Leader || rf.killed {
 		return 0, rf.currentTerm, false
 	}
-
-	entry := Entry{
-		Index: rf.lastLogIndex() + 1,
-		Term:  rf.currentTerm,
-		Data:  command,
-	}
-	rf.log = append(rf.log, entry)
-	rf.appendLogPersist([]Entry{entry})
-	rf.matchIndex[rf.id] = entry.Index
-	// Our own match advanced; in a single-node cluster that alone is a
-	// majority, so the commit check cannot wait for follower ACKs.
-	rf.maybeAdvanceCommit()
-
-	// Wake all replicators to push the new entry immediately.
-	for _, c := range rf.replicateCond {
-		c.Signal()
-	}
-	return entry.Index, entry.Term, true
+	index := rf.appendLocal(command)
+	return index, rf.currentTerm, true
 }
 
-// GetState returns the current term and whether this node believes it is the
-// leader.
+func (rf *Raft) appendLocal(command []byte) uint64 {
+	entry := Entry{Index: rf.lastLogIndex() + 1, Term: rf.currentTerm, Data: command}
+	rf.log = append(rf.log, entry)
+	rf.persistAppend([]Entry{entry})
+	rf.emit(EventAppended, entry.Index, rf.id, "")
+	rf.maybeAdvanceCommit()
+	rf.wakeReplicators()
+	return entry.Index
+}
+
+// ReadIndex returns an index such that a read served once the state machine
+// has applied it is linearizable. It proves this node is still the leader by
+// waiting for a round of acknowledgements sent after the call (thesis §6.4).
+func (rf *Raft) ReadIndex(ctx context.Context) (uint64, error) {
+	rf.mu.Lock()
+	if rf.state != Leader || rf.killed {
+		rf.mu.Unlock()
+		return 0, ErrNotLeader
+	}
+	rf.readSeq++
+	req := &readRequest{seq: rf.readSeq, done: make(chan struct{})}
+	rf.reads = append(rf.reads, req)
+	rf.completeReads()
+	rf.wakeReplicators()
+	rf.mu.Unlock()
+
+	select {
+	case <-req.done:
+		return req.index, req.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (rf *Raft) completeReads() {
+	if len(rf.reads) == 0 {
+		return
+	}
+	// Until something from this term commits, the commit index may be behind
+	// what earlier leaders already acknowledged.
+	if term, ok := rf.termAt(rf.commitIndex); !ok || term != rf.currentTerm {
+		return
+	}
+	confirmed := rf.majority(rf.readSeq, func(p *peerState) uint64 { return p.ackedRead })
+	n := 0
+	for n < len(rf.reads) && rf.reads[n].seq <= confirmed {
+		rf.reads[n].index = rf.commitIndex
+		close(rf.reads[n].done)
+		n++
+	}
+	rf.reads = rf.reads[n:]
+}
+
+func (rf *Raft) failReads() {
+	for _, r := range rf.reads {
+		r.err = ErrNotLeader
+		close(r.done)
+	}
+	rf.reads = nil
+}
+
+// majority returns the highest value reached by a majority of nodes.
+func (rf *Raft) majority(self uint64, of func(*peerState) uint64) uint64 {
+	values := []uint64{self}
+	for _, p := range rf.peers {
+		values = append(values, of(p))
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] > values[j] })
+	return values[len(values)/2]
+}
+
 func (rf *Raft) GetState() (uint64, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	return rf.currentTerm, rf.state == Leader
 }
 
-// LeaderID returns the last known leader (0 if unknown).
+func (rf *Raft) State() State {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.state
+}
+
+// LeaderID returns the current leader as far as this node knows, or 0.
 func (rf *Raft) LeaderID() uint64 {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	if rf.state == Leader {
-		return rf.id
-	}
 	return rf.leaderID
 }
 
-// CommitIndex returns the current commit index.
 func (rf *Raft) CommitIndex() uint64 {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	return rf.commitIndex
 }
 
-// DebugEntry is one log entry as reported by Debug.
+// BaseIndex returns the last index compacted out of the log. A state machine
+// behind it can only be repaired from the snapshot.
+func (rf *Raft) BaseIndex() uint64 {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.baseIndex
+}
+
 type DebugEntry struct {
 	Index uint64 `json:"index"`
 	Term  uint64 `json:"term"`
-	Data  []byte `json:"-"` // raw payload; the server decodes it for display
+	Data  []byte `json:"-"`
 }
 
-// DebugPeerProgress is the leader's replication bookkeeping for one peer.
 type DebugPeerProgress struct {
-	NextIndex  uint64 `json:"next_index"`
-	MatchIndex uint64 `json:"match_index"`
+	NextIndex     uint64 `json:"next_index"`
+	MatchIndex    uint64 `json:"match_index"`
+	LastContactMs int64  `json:"last_contact_ms"`
+	Reachable     bool   `json:"reachable"`
+	Snapshotting  bool   `json:"snapshotting"`
 }
 
-// DebugInfo is a read-only snapshot of a node's Raft state for inspection.
 type DebugInfo struct {
-	ID            uint64 `json:"id"`
-	State         string `json:"state"`
-	Term          uint64 `json:"term"`
-	VotedFor      uint64 `json:"voted_for"`
-	LeaderID      uint64 `json:"leader_id"`
-	CommitIndex   uint64 `json:"commit_index"`
-	LastApplied   uint64 `json:"last_applied"`
-	SnapshotIndex uint64 `json:"snapshot_index"`
-	SnapshotTerm  uint64 `json:"snapshot_term"`
-	FirstLogIndex uint64 `json:"first_log_index"`
-	LastLogIndex  uint64 `json:"last_log_index"`
-	LogEntryCount int    `json:"log_entry_count"`
+	ID              uint64 `json:"id"`
+	State           string `json:"state"`
+	Term            uint64 `json:"term"`
+	VotedFor        uint64 `json:"voted_for"`
+	LeaderID        uint64 `json:"leader_id"`
+	CommitIndex     uint64 `json:"commit_index"`
+	LastApplied     uint64 `json:"last_applied"`
+	SnapshotIndex   uint64 `json:"snapshot_index"`
+	SnapshotTerm    uint64 `json:"snapshot_term"`
+	FirstLogIndex   uint64 `json:"first_log_index"`
+	LastLogIndex    uint64 `json:"last_log_index"`
+	LogEntryCount   int    `json:"log_entry_count"`
+	LeaderContactMs int64  `json:"leader_contact_ms"`
 
-	RecentEntries []DebugEntry                 `json:"recent_entries"`
+	RecentEntries []DebugEntry                 `json:"recent_entries,omitempty"`
 	PeerProgress  map[uint64]DebugPeerProgress `json:"peer_progress,omitempty"` // leader only
 }
 
-// Debug returns a consistent snapshot of the node's state, including up to
-// maxEntries most recent log entries. Read-only; for inspection UIs.
+// Debug returns a consistent view of the node for inspection, with up to
+// maxEntries of the most recent log entries.
 func (rf *Raft) Debug(maxEntries int) DebugInfo {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
 	info := DebugInfo{
-		ID:            rf.id,
-		State:         rf.state.String(),
-		Term:          rf.currentTerm,
-		VotedFor:      rf.votedFor,
-		LeaderID:      rf.leaderID,
-		CommitIndex:   rf.commitIndex,
-		LastApplied:   rf.lastApplied,
-		SnapshotIndex: rf.lastSnapshotIndex,
-		SnapshotTerm:  rf.lastSnapshotTerm,
-		FirstLogIndex: rf.firstLogIndex(),
-		LastLogIndex:  rf.lastLogIndex(),
-		LogEntryCount: len(rf.log),
+		ID:              rf.id,
+		State:           rf.state.String(),
+		Term:            rf.currentTerm,
+		VotedFor:        rf.votedFor,
+		LeaderID:        rf.leaderID,
+		CommitIndex:     rf.commitIndex,
+		LastApplied:     rf.lastApplied,
+		SnapshotIndex:   rf.snapshot.Index,
+		SnapshotTerm:    rf.snapshot.Term,
+		FirstLogIndex:   rf.firstLogIndex(),
+		LastLogIndex:    rf.lastLogIndex(),
+		LogEntryCount:   len(rf.log),
+		LeaderContactMs: -1,
+	}
+	if !rf.leaderContact.IsZero() {
+		info.LeaderContactMs = time.Since(rf.leaderContact).Milliseconds()
 	}
 	if rf.state == Leader {
-		info.LeaderID = rf.id
-		info.PeerProgress = make(map[uint64]DebugPeerProgress, len(rf.peers))
-		for _, p := range rf.peers {
-			info.PeerProgress[p] = DebugPeerProgress{
-				NextIndex:  rf.nextIndex[p],
-				MatchIndex: rf.matchIndex[p],
+		info.LeaderContactMs = 0
+		info.PeerProgress = map[uint64]DebugPeerProgress{
+			rf.id: {NextIndex: rf.lastLogIndex() + 1, MatchIndex: rf.lastLogIndex(), Reachable: true},
+		}
+		for id, p := range rf.peers {
+			info.PeerProgress[id] = DebugPeerProgress{
+				NextIndex:     p.next,
+				MatchIndex:    p.match,
+				LastContactMs: time.Since(p.lastContact).Milliseconds(),
+				Reachable:     !p.paused,
+				Snapshotting:  p.snapshotting,
 			}
 		}
 	}
 
-	start := 0
-	if maxEntries > 0 && len(rf.log) > maxEntries {
-		start = len(rf.log) - maxEntries
-	}
+	start := max(0, len(rf.log)-maxEntries)
 	for _, e := range rf.log[start:] {
-		info.RecentEntries = append(info.RecentEntries, DebugEntry{
-			Index: e.Index,
-			Term:  e.Term,
-			Data:  append([]byte(nil), e.Data...),
-		})
+		info.RecentEntries = append(info.RecentEntries, DebugEntry{Index: e.Index, Term: e.Term, Data: e.Data})
 	}
 	return info
 }
 
-// Snapshot tells Raft the application has serialized its state through
-// `index`; the log can be compacted up to and including it.
-func (rf *Raft) Snapshot(index uint64, snapshot []byte) error {
+// --- Snapshots ---
+
+// Snapshot stores the state machine's serialized state through index and
+// compacts the log below it, minus the trailing entries.
+func (rf *Raft) Snapshot(index uint64, data []byte) error {
+	rf.snapMu.Lock()
+	defer rf.snapMu.Unlock()
+
 	rf.mu.Lock()
-	defer rf.mu.Unlock()
-
-	if index <= rf.lastSnapshotIndex {
-		return nil // Already compacted past this point
-	}
-	if index > rf.lastApplied {
-		return fmt.Errorf("raft: cannot snapshot unapplied index %d (applied %d)", index, rf.lastApplied)
-	}
-
 	term, ok := rf.termAt(index)
-	if !ok {
-		return fmt.Errorf("raft: snapshot index %d out of range", index)
+	stale := index <= rf.snapshot.Index
+	commit := rf.commitIndex
+	rf.mu.Unlock()
+	if stale {
+		return nil
+	}
+	if index > commit || !ok {
+		return fmt.Errorf("raft: cannot snapshot index %d (commit %d)", index, commit)
 	}
 
-	rf.log = rf.entriesFrom(index + 1)
-	rf.lastSnapshotIndex = index
-	rf.lastSnapshotTerm = term
-
-	// Order: snapshot data first, then markers, then the trimmed log. A
-	// crash in between leaves either extra (already-committed) entries or a
-	// newer snapshot than the markers claim — both are reconciled on load.
-	if err := rf.storage.SaveSnapshot(snapshot); err != nil {
+	// Writing the data can take a while. Heartbeats must keep flowing.
+	meta := SnapshotMeta{Index: index, Term: term}
+	if err := rf.storage.SaveSnapshot(meta, data); err != nil {
 		return err
 	}
-	rf.persistMeta()
-	rf.rewriteLogPersist()
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.snapshot = meta
+	if rf.killed {
+		return nil
+	}
+	if index > rf.trailing && index-rf.trailing > rf.baseIndex {
+		base := index - rf.trailing
+		rf.baseTerm, _ = rf.termAt(base)
+		rf.log = rf.entriesFrom(base + 1)
+		rf.baseIndex = base
+		rf.persistMeta()
+		rf.persistRewrite()
+	}
+	rf.emit(EventSnapshot, index, 0, fmt.Sprintf("%d bytes, log now starts at %d", len(data), rf.firstLogIndex()))
 	return nil
 }
 
-// ReadSnapshot returns the most recently saved snapshot.
-func (rf *Raft) ReadSnapshot() ([]byte, error) {
-	return rf.storage.ReadSnapshot()
+func (rf *Raft) ReadSnapshot() (SnapshotMeta, []byte, error) {
+	rf.snapMu.Lock()
+	defer rf.snapMu.Unlock()
+	_, data, err := rf.storage.ReadSnapshot()
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.snapshot, data, err
 }
 
-// --- Election ---
+// --- Elections ---
 
 func (rf *Raft) resetElectionTimer() {
-	timeout := electionTimeoutMin +
-		time.Duration(rand.Int63n(int64(electionTimeoutMax-electionTimeoutMin)))
-	rf.electionDeadline = time.Now().Add(timeout)
+	spread := int64(electionTimeoutMax - electionTimeoutMin)
+	rf.electionDeadline = time.Now().Add(electionTimeoutMin + time.Duration(rand.Int63n(spread)))
 }
 
 func (rf *Raft) ticker() {
-	for !rf.isKilled() {
-		time.Sleep(tickInterval)
-
+	tick := time.NewTicker(tickInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-rf.done:
+			return
+		case <-tick.C:
+		}
 		rf.mu.Lock()
-		switch rf.state {
-		case Leader:
-			if time.Since(rf.lastHeartbeat) >= heartbeatInterval {
-				rf.lastHeartbeat = time.Now()
-				for _, c := range rf.replicateCond {
-					c.Signal()
-				}
-			}
-		default:
-			if time.Now().After(rf.electionDeadline) {
-				rf.startElection()
-			}
+		if !rf.killed {
+			rf.tick()
 		}
 		rf.mu.Unlock()
 	}
 }
 
-// startElection is called with mu held.
+func (rf *Raft) tick() {
+	now := time.Now()
+	if rf.state != Leader {
+		if now.After(rf.electionDeadline) {
+			rf.startPreVote()
+		}
+		return
+	}
+
+	active := 1
+	for _, p := range rf.peers {
+		if p.snapshotting || now.Sub(p.lastContact) < quorumTimeout {
+			active++
+		}
+	}
+	if active*2 <= len(rf.ids) {
+		rf.stepDown(rf.currentTerm, 0, "lost contact with a majority")
+		return
+	}
+
+	if now.Sub(rf.lastHeartbeat) >= heartbeatInterval {
+		rf.lastHeartbeat = now
+		for _, p := range rf.peers {
+			p.heartbeatDue = true
+		}
+		rf.wakeReplicators()
+	}
+}
+
+// startPreVote checks that a majority would elect this node before it bumps
+// its term, so a node coming back from a partition can't depose a healthy
+// leader (thesis §9.6).
+func (rf *Raft) startPreVote() {
+	rf.state = PreCandidate
+	rf.leaderID = 0
+	rf.resetElectionTimer()
+	rf.emit(EventPreVote, 0, 0, "election timeout, asking for support")
+	rf.campaign(true)
+}
+
 func (rf *Raft) startElection() {
 	rf.state = Candidate
 	rf.currentTerm++
 	rf.votedFor = rf.id
 	rf.persistMeta()
 	rf.resetElectionTimer()
+	rf.emit(EventElection, 0, 0, "")
+	rf.campaign(false)
+}
 
+func (rf *Raft) campaign(pre bool) {
+	term, state := rf.currentTerm, rf.state
 	args := &RequestVoteArgs{
-		Term:         rf.currentTerm,
+		Term:         term,
 		CandidateID:  rf.id,
 		LastLogIndex: rf.lastLogIndex(),
 		LastLogTerm:  rf.lastLogTerm(),
+		PreVote:      pre,
 	}
-	term := rf.currentTerm
-	votes := 1 // self
-
-	// A single-node cluster wins immediately — there are no reply handlers
-	// to perform the majority check otherwise.
-	if votes*2 > len(rf.peers) {
-		rf.becomeLeader()
-		return
+	if pre {
+		args.Term = term + 1
 	}
 
-	for _, peer := range rf.peers {
-		if peer == rf.id {
-			continue
+	votes := 0
+	deadline := rf.electionDeadline
+	count := func() {
+		votes++
+		if votes*2 <= len(rf.ids) {
+			return
 		}
+		if pre {
+			rf.startElection()
+		} else {
+			rf.becomeLeader()
+		}
+	}
+
+	for id := range rf.peers {
 		go func(peer uint64) {
 			reply, err := rf.transport.RequestVote(peer, args)
 			if err != nil || reply == nil {
@@ -547,429 +779,442 @@ func (rf *Raft) startElection() {
 			}
 			rf.mu.Lock()
 			defer rf.mu.Unlock()
-
-			if reply.Term > rf.currentTerm {
-				rf.becomeFollower(reply.Term, 0)
+			if rf.killed {
 				return
 			}
-			// Stale response for an old election
-			if rf.state != Candidate || rf.currentTerm != term {
+			if reply.Term > rf.currentTerm && !reply.VoteGranted {
+				rf.stepDown(reply.Term, 0, fmt.Sprintf("node %d is at term %d", peer, reply.Term))
+				return
+			}
+			// The deadline identifies the round, since pre-votes share a term.
+			if rf.state != state || rf.currentTerm != term || !rf.electionDeadline.Equal(deadline) {
 				return
 			}
 			if reply.VoteGranted {
-				votes++
-				if votes*2 > len(rf.peers) {
-					rf.becomeLeader()
+				if !pre {
+					rf.emit(EventVoteReceived, 0, peer, "")
 				}
+				count()
 			}
-		}(peer)
+		}(id)
 	}
+	count()
 }
 
-// becomeFollower is called with mu held.
-func (rf *Raft) becomeFollower(term uint64, leaderID uint64) {
-	changed := term > rf.currentTerm
-	if changed {
+// stepDown turns the node into a follower, adopting term if it is newer.
+func (rf *Raft) stepDown(term, leader uint64, why string) {
+	if term > rf.currentTerm {
 		rf.currentTerm = term
 		rf.votedFor = 0
+		rf.leaderID = 0
+		rf.persistMeta()
+	}
+	if rf.state == Leader {
+		rf.emit(EventStepDown, 0, 0, why)
+		rf.leaderID = 0
+		rf.failReads()
+		rf.resetElectionTimer()
 	}
 	rf.state = Follower
-	if leaderID != 0 {
-		rf.leaderID = leaderID
-	}
-	if changed {
-		rf.persistMeta()
+	if leader != 0 && leader != rf.leaderID {
+		rf.leaderID = leader
+		rf.emit(EventFollowing, 0, leader, "")
 	}
 }
 
-// becomeLeader is called with mu held.
 func (rf *Raft) becomeLeader() {
 	rf.state = Leader
 	rf.leaderID = rf.id
-	last := rf.lastLogIndex()
+	now := time.Now()
 	for _, p := range rf.peers {
-		rf.nextIndex[p] = last + 1
-		rf.matchIndex[p] = 0
+		*p = peerState{next: rf.lastLogIndex() + 1, lastContact: now, heartbeatDue: true, cond: p.cond}
 	}
-	rf.lastHeartbeat = time.Now()
+	rf.lastHeartbeat = now
+	rf.emit(EventLeader, rf.lastLogIndex(), 0, "")
 
-	// Append a no-op entry in our own term (§5.4.2): a leader may only
-	// commit entries from its current term by counting replicas, so without
-	// this a quiet cluster would leave prior-term entries committed on a
-	// majority but never APPLIED after a leader change.
-	noop := Entry{Index: last + 1, Term: rf.currentTerm, Data: nil}
-	rf.log = append(rf.log, noop)
-	rf.appendLogPersist([]Entry{noop})
-	rf.matchIndex[rf.id] = noop.Index
-	rf.maybeAdvanceCommit() // single-node clusters commit right here
-
-	// Immediate replication round to assert leadership and push the no-op.
-	for _, c := range rf.replicateCond {
-		c.Signal()
-	}
+	// Only entries of the current term can be committed by counting replicas
+	// (§5.4.2). The no-op gets everything before it committed right away.
+	rf.appendLocal(nil)
 }
 
-// --- RPC handlers (invoked by the transport layer) ---
+// --- RPC handlers, called by the transport without the lock ---
 
 func (rf *Raft) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-
-	reply := &RequestVoteReply{Term: rf.currentTerm}
-
-	if args.Term < rf.currentTerm {
-		return reply
-	}
-	if args.Term > rf.currentTerm {
-		rf.becomeFollower(args.Term, 0)
-		reply.Term = rf.currentTerm
+	if rf.killed {
+		return &RequestVoteReply{}
 	}
 
-	// §5.4.1 election restriction: only vote for candidates whose log is at
-	// least as up-to-date as ours.
 	upToDate := args.LastLogTerm > rf.lastLogTerm() ||
 		(args.LastLogTerm == rf.lastLogTerm() && args.LastLogIndex >= rf.lastLogIndex())
 
-	if (rf.votedFor == 0 || rf.votedFor == args.CandidateID) && upToDate {
-		rf.votedFor = args.CandidateID
-		rf.persistMeta()
-		reply.VoteGranted = true
-		rf.resetElectionTimer()
+	if args.PreVote {
+		leaderAlive := rf.state == Leader || time.Since(rf.leaderContact) < electionTimeoutMin
+		return &RequestVoteReply{
+			Term:        rf.currentTerm,
+			VoteGranted: args.Term > rf.currentTerm && upToDate && !leaderAlive,
+		}
 	}
-	return reply
+
+	if args.Term > rf.currentTerm {
+		rf.stepDown(args.Term, 0, fmt.Sprintf("node %d started an election", args.CandidateID))
+	}
+	grant := args.Term == rf.currentTerm && upToDate &&
+		(rf.votedFor == 0 || rf.votedFor == args.CandidateID)
+	if grant {
+		if rf.votedFor != args.CandidateID {
+			rf.votedFor = args.CandidateID
+			rf.persistMeta()
+		}
+		rf.resetElectionTimer()
+		rf.emit(EventVoteGranted, 0, args.CandidateID, "")
+	}
+	return &RequestVoteReply{Term: rf.currentTerm, VoteGranted: grant}
+}
+
+// acceptLeader is the common start of the leader-to-follower RPCs. It returns
+// false if the sender is a deposed leader.
+func (rf *Raft) acceptLeader(term, leader uint64) bool {
+	if rf.killed || term < rf.currentTerm {
+		return false
+	}
+	rf.stepDown(term, leader, fmt.Sprintf("node %d is the leader", leader))
+	rf.leaderContact = time.Now()
+	rf.resetElectionTimer()
+	return true
 }
 
 func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-
+	if !rf.acceptLeader(args.Term, args.LeaderID) {
+		return &AppendEntriesReply{Term: rf.currentTerm}
+	}
 	reply := &AppendEntriesReply{Term: rf.currentTerm}
 
-	if args.Term < rf.currentTerm {
-		return reply
-	}
-	rf.becomeFollower(args.Term, args.LeaderID)
-	reply.Term = rf.currentTerm
-	rf.resetElectionTimer()
-
-	// Consistency check on the entry preceding the new ones.
 	if args.PrevLogIndex > rf.lastLogIndex() {
 		reply.ConflictIndex = rf.lastLogIndex() + 1
-		reply.ConflictTerm = 0
 		return reply
 	}
-	if args.PrevLogIndex >= rf.firstLogIndex()-1 {
-		prevTerm, ok := rf.termAt(args.PrevLogIndex)
-		if !ok {
-			// PrevLogIndex is inside our snapshot: everything there is
-			// committed, so treat the check as passed at the snapshot edge.
-			reply.ConflictIndex = rf.lastSnapshotIndex + 1
-			reply.ConflictTerm = 0
-			return reply
-		}
-		if prevTerm != args.PrevLogTerm {
-			// Fast backtracking: report the first index of the conflicting term.
-			reply.ConflictTerm = prevTerm
-			ci := args.PrevLogIndex
-			for ci > rf.firstLogIndex() {
-				t, ok := rf.termAt(ci - 1)
-				if !ok || t != prevTerm {
-					break
-				}
-				ci--
+	// Below baseIndex everything is committed, so it can't conflict.
+	if prevTerm, ok := rf.termAt(args.PrevLogIndex); ok && prevTerm != args.PrevLogTerm {
+		reply.ConflictTerm = prevTerm
+		reply.ConflictIndex = args.PrevLogIndex
+		for reply.ConflictIndex > rf.firstLogIndex() {
+			if t, _ := rf.termAt(reply.ConflictIndex - 1); t != prevTerm {
+				break
 			}
-			reply.ConflictIndex = ci
-			return reply
+			reply.ConflictIndex--
 		}
+		return reply
 	}
 
-	// Append/overwrite entries. Only truncate on a REAL conflict (§5.3);
-	// a stale duplicate AppendEntries must not undo newer entries.
 	for i, entry := range args.Entries {
-		if entry.Index <= rf.lastSnapshotIndex {
-			continue // already compacted, therefore already committed
+		if entry.Index <= rf.baseIndex {
+			continue
 		}
-		existingTerm, ok := rf.termAt(entry.Index)
-		if ok && existingTerm == entry.Term {
-			continue // already have it
+		term, ok := rf.termAt(entry.Index)
+		if ok && term == entry.Term {
+			continue
 		}
-		// Conflict or past our end: truncate from here and append the rest.
-		truncating := entry.Index <= rf.lastLogIndex()
-		rf.log = rf.log[:entry.Index-rf.firstLogIndex()]
-		rf.log = append(rf.log, args.Entries[i:]...)
-		if truncating {
-			rf.rewriteLogPersist()
-		} else {
-			rf.appendLogPersist(args.Entries[i:])
+		fresh := args.Entries[i:]
+		if !ok {
+			rf.log = append(rf.log, fresh...)
+			rf.persistAppend(fresh)
+			break
 		}
+		if entry.Index <= rf.commitIndex {
+			panic(fmt.Sprintf("raft: leader %d conflicts with committed entry %d", args.LeaderID, entry.Index))
+		}
+		rf.emit(EventTruncate, entry.Index, args.LeaderID,
+			fmt.Sprintf("dropped %d uncommitted entries", rf.lastLogIndex()-entry.Index+1))
+		rf.log = append(rf.log[:entry.Index-rf.firstLogIndex()], fresh...)
+		rf.persistRewrite()
 		break
 	}
 
-	// Advance commit index.
-	if args.LeaderCommit > rf.commitIndex {
-		newCommit := args.LeaderCommit
-		if last := rf.lastLogIndex(); newCommit > last {
-			newCommit = last
-		}
-		if newCommit > rf.commitIndex {
-			rf.commitIndex = newCommit
-			rf.applyCond.Signal()
-		}
+	// Only what this RPC covered is known to match the leader's log.
+	verified := args.PrevLogIndex + uint64(len(args.Entries))
+	if len(args.Entries) > 0 {
+		rf.emit(EventAppended, verified, rf.id, "")
 	}
-
+	if commit := min(args.LeaderCommit, verified); commit > rf.commitIndex {
+		rf.commitIndex = commit
+		rf.applyCond.Signal()
+		rf.emit(EventCommit, commit, 0, "")
+	}
 	reply.Success = true
 	return reply
 }
 
 func (rf *Raft) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply {
+	rf.snapMu.Lock()
+	defer rf.snapMu.Unlock()
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-
+	if !rf.acceptLeader(args.Term, args.LeaderID) {
+		return &InstallSnapshotReply{Term: rf.currentTerm}
+	}
 	reply := &InstallSnapshotReply{Term: rf.currentTerm}
-	if args.Term < rf.currentTerm {
+	if args.LastIncludedIndex <= rf.commitIndex {
 		return reply
 	}
-	rf.becomeFollower(args.Term, args.LeaderID)
-	reply.Term = rf.currentTerm
-	rf.resetElectionTimer()
 
-	if args.LastIncludedIndex <= rf.lastSnapshotIndex ||
-		args.LastIncludedIndex <= rf.lastApplied {
-		return reply // stale snapshot
+	meta := SnapshotMeta{Index: args.LastIncludedIndex, Term: args.LastIncludedTerm}
+	if err := rf.storage.SaveSnapshot(meta, args.Data); err != nil {
+		panic("raft: save snapshot: " + err.Error())
 	}
 
-	// Retain any log suffix that extends beyond the snapshot; drop the rest.
-	if term, ok := rf.termAt(args.LastIncludedIndex); ok && term == args.LastIncludedTerm {
-		rf.log = rf.entriesFrom(args.LastIncludedIndex + 1)
+	if term, ok := rf.termAt(meta.Index); ok && term == meta.Term {
+		rf.log = rf.entriesFrom(meta.Index + 1)
 	} else {
 		rf.log = nil
 	}
-	rf.lastSnapshotIndex = args.LastIncludedIndex
-	rf.lastSnapshotTerm = args.LastIncludedTerm
-
-	if err := rf.storage.SaveSnapshot(args.Data); err != nil {
-		panic("raft: save snapshot: " + err.Error())
-	}
+	rf.snapshot = meta
+	rf.baseIndex, rf.baseTerm = meta.Index, meta.Term
 	rf.persistMeta()
-	rf.rewriteLogPersist()
+	rf.persistRewrite()
+	rf.commitIndex = meta.Index
 
-	if rf.commitIndex < args.LastIncludedIndex {
-		rf.commitIndex = args.LastIncludedIndex
-	}
-	rf.lastApplied = args.LastIncludedIndex
-
-	// Hand the snapshot to the state machine outside the lock.
-	msg := ApplyMsg{
+	rf.pendingSnapshot = &ApplyMsg{
 		SnapshotValid: true,
 		Snapshot:      args.Data,
-		SnapshotIndex: args.LastIncludedIndex,
-		SnapshotTerm:  args.LastIncludedTerm,
+		SnapshotIndex: meta.Index,
+		SnapshotTerm:  meta.Term,
 	}
-	go func() {
-		rf.applyCh <- msg
-	}()
+	rf.applyCond.Signal()
+	rf.resetElectionTimer()
+	rf.emit(EventSnapshotInstalled, meta.Index, args.LeaderID, fmt.Sprintf("%d bytes", len(args.Data)))
 	return reply
 }
 
-// --- Replication (leader side) ---
+// --- Replication ---
 
-// replicator runs per peer, pushing entries whenever signaled.
-func (rf *Raft) replicator(peer uint64) {
-	rf.mu.Lock()
-	cond := rf.replicateCond[peer]
-	for !rf.killed {
-		// Wait until we're the leader with something to send (or a heartbeat).
-		cond.Wait()
-		if rf.killed {
-			break
-		}
-		for rf.state == Leader && !rf.killed {
-			var again bool
-			if rf.nextIndex[peer] < rf.firstLogIndex() {
-				again = rf.sendSnapshotTo(peer) // temporarily releases the lock
-			} else {
-				again = rf.sendEntriesTo(peer) // temporarily releases the lock
-			}
-			if !again {
-				break // retry on the next heartbeat signal
-			}
-		}
+func (rf *Raft) wakeReplicators() {
+	for _, p := range rf.peers {
+		p.cond.Signal()
 	}
-	rf.mu.Unlock()
 }
 
-// sendEntriesTo pushes one AppendEntries RPC. Called with mu held; releases
-// it during the RPC. Returns true if another round is needed immediately.
-func (rf *Raft) sendEntriesTo(peer uint64) bool {
-	next := rf.nextIndex[peer]
-	prevIndex := next - 1
-	prevTerm, ok := rf.termAt(prevIndex)
+func (rf *Raft) needsSend(p *peerState) bool {
+	if rf.state != Leader {
+		return false
+	}
+	return p.heartbeatDue || (!p.paused &&
+		(p.next <= rf.lastLogIndex() || p.ackedRead < rf.readSeq || p.sentCommit < rf.commitIndex))
+}
+
+func (rf *Raft) replicator(peer uint64) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	p := rf.peers[peer]
+	for !rf.killed {
+		if !rf.needsSend(p) {
+			p.cond.Wait()
+			continue
+		}
+		p.heartbeatDue = false
+		if p.next < rf.firstLogIndex() {
+			rf.sendSnapshot(peer, p)
+		} else {
+			rf.sendEntries(peer, p)
+		}
+	}
+}
+
+// exchange runs one RPC with the lock released and handles what every reply
+// has in common. It returns true if this node still leads the term the request
+// was sent in and the peer acknowledged that.
+func (rf *Raft) exchange(peer uint64, p *peerState, call func() (uint64, error)) bool {
+	term, seq := rf.currentTerm, rf.readSeq
+	rf.mu.Unlock()
+	replyTerm, err := call()
+	rf.mu.Lock()
+
+	if rf.killed || rf.state != Leader || rf.currentTerm != term {
+		return false
+	}
+	if err != nil || replyTerm < term {
+		if !p.paused {
+			rf.emit(EventPeerDown, 0, peer, "")
+		}
+		p.paused = true
+		return false
+	}
+	if replyTerm > term {
+		rf.stepDown(replyTerm, 0, fmt.Sprintf("node %d is at term %d", peer, replyTerm))
+		return false
+	}
+	if p.paused {
+		rf.emit(EventPeerUp, 0, peer, "")
+	}
+	p.paused = false
+	p.lastContact = time.Now()
+	p.ackedRead = max(p.ackedRead, seq)
+	rf.completeReads()
+	return true
+}
+
+func (rf *Raft) sendEntries(peer uint64, p *peerState) {
+	prevTerm, ok := rf.termAt(p.next - 1)
 	if !ok {
-		return true // races with compaction: caller will send a snapshot
+		panic(fmt.Sprintf("raft: next index %d of node %d outside log [%d, %d]",
+			p.next, peer, rf.firstLogIndex(), rf.lastLogIndex()))
 	}
 	args := &AppendEntriesArgs{
 		Term:         rf.currentTerm,
 		LeaderID:     rf.id,
-		PrevLogIndex: prevIndex,
+		PrevLogIndex: p.next - 1,
 		PrevLogTerm:  prevTerm,
-		Entries:      rf.entriesFrom(next),
+		Entries:      rf.nextBatch(p.next),
 		LeaderCommit: rf.commitIndex,
 	}
-	term := rf.currentTerm
 
-	rf.mu.Unlock()
-	reply, err := rf.transport.AppendEntries(peer, args)
-	rf.mu.Lock()
-
-	if err != nil || reply == nil {
-		return false // unreachable; retry on next heartbeat
-	}
-	if rf.state != Leader || rf.currentTerm != term || rf.killed {
-		return false // world changed while we were unlocked
-	}
-	if reply.Term > rf.currentTerm {
-		rf.becomeFollower(reply.Term, 0)
-		return false
+	var reply *AppendEntriesReply
+	acked := rf.exchange(peer, p, func() (uint64, error) {
+		var err error
+		if reply, err = rf.transport.AppendEntries(peer, args); err != nil {
+			return 0, err
+		}
+		return reply.Term, nil
+	})
+	if !acked {
+		return
 	}
 
 	if reply.Success {
-		match := args.PrevLogIndex + uint64(len(args.Entries))
-		if match > rf.matchIndex[peer] {
-			rf.matchIndex[peer] = match
+		p.sentCommit = args.LeaderCommit
+		if match := args.PrevLogIndex + uint64(len(args.Entries)); match > p.match {
+			p.match = match
+			p.next = match + 1
+			rf.emit(EventAcked, match, peer, "")
+			rf.maybeAdvanceCommit()
 		}
-		if match+1 > rf.nextIndex[peer] {
-			rf.nextIndex[peer] = match + 1
-		}
-		rf.maybeAdvanceCommit()
-		// More entries may have arrived while we were sending.
-		return rf.nextIndex[peer] <= rf.lastLogIndex()
+		return
 	}
 
-	// Rejected: backtrack using the conflict hints.
+	// Skip back a whole term at a time: to just after our last entry of the
+	// conflicting term, or to where the follower's run of it begins.
+	next := reply.ConflictIndex
 	if reply.ConflictTerm != 0 {
-		// If we have entries of ConflictTerm, resume after our last one.
-		lastOfTerm := uint64(0)
-		for i := len(rf.log) - 1; i >= 0; i-- {
+		for i := len(rf.log) - 1; i >= 0 && rf.log[i].Term >= reply.ConflictTerm; i-- {
 			if rf.log[i].Term == reply.ConflictTerm {
-				lastOfTerm = rf.log[i].Index
+				next = rf.log[i].Index + 1
 				break
 			}
 		}
-		if lastOfTerm > 0 {
-			rf.nextIndex[peer] = lastOfTerm + 1
-		} else {
-			rf.nextIndex[peer] = reply.ConflictIndex
+	}
+	p.next = max(1, min(next, args.PrevLogIndex))
+}
+
+func (rf *Raft) sendSnapshot(peer uint64, p *peerState) {
+	p.snapshotting = true
+	var meta SnapshotMeta
+	acked := rf.exchange(peer, p, func() (uint64, error) {
+		var data []byte
+		var err error
+		if meta, data, err = rf.ReadSnapshot(); err != nil {
+			return 0, err
 		}
-	} else if reply.ConflictIndex > 0 {
-		rf.nextIndex[peer] = reply.ConflictIndex
-	} else if rf.nextIndex[peer] > 1 {
-		rf.nextIndex[peer]--
+		if len(data) == 0 {
+			return 0, errors.New("raft: no snapshot to send")
+		}
+		rf.mu.Lock()
+		args := &InstallSnapshotArgs{
+			Term:              rf.currentTerm,
+			LeaderID:          rf.id,
+			LastIncludedIndex: meta.Index,
+			LastIncludedTerm:  meta.Term,
+			Data:              data,
+		}
+		leading := rf.state == Leader
+		rf.mu.Unlock()
+		if !leading {
+			return 0, ErrNotLeader
+		}
+		reply, err := rf.transport.InstallSnapshot(peer, args)
+		if err != nil {
+			return 0, err
+		}
+		return reply.Term, nil
+	})
+	p.snapshotting = false
+	if !acked {
+		return
 	}
-	if rf.nextIndex[peer] < 1 {
-		rf.nextIndex[peer] = 1
+	p.next = max(p.next, meta.Index+1)
+	if meta.Index > p.match {
+		p.match = meta.Index
+		rf.emit(EventSnapshotSent, meta.Index, peer, "")
+		rf.maybeAdvanceCommit()
 	}
-	return true // retry immediately with the adjusted index
 }
 
-// sendSnapshotTo installs the current snapshot on a lagging peer.
-// Called with mu held; releases it during the RPC. Returns true if the
-// replicator should immediately continue with log entries.
-func (rf *Raft) sendSnapshotTo(peer uint64) bool {
-	snapshot, err := rf.storage.ReadSnapshot()
-	if err != nil || len(snapshot) == 0 {
-		return false
-	}
-	args := &InstallSnapshotArgs{
-		Term:              rf.currentTerm,
-		LeaderID:          rf.id,
-		LastIncludedIndex: rf.lastSnapshotIndex,
-		LastIncludedTerm:  rf.lastSnapshotTerm,
-		Data:              snapshot,
-	}
-	term := rf.currentTerm
-
-	rf.mu.Unlock()
-	reply, rpcErr := rf.transport.InstallSnapshot(peer, args)
-	rf.mu.Lock()
-
-	if rpcErr != nil || reply == nil {
-		return false
-	}
-	if rf.state != Leader || rf.currentTerm != term || rf.killed {
-		return false
-	}
-	if reply.Term > rf.currentTerm {
-		rf.becomeFollower(reply.Term, 0)
-		return false
-	}
-	if args.LastIncludedIndex+1 > rf.nextIndex[peer] {
-		rf.nextIndex[peer] = args.LastIncludedIndex + 1
-	}
-	if args.LastIncludedIndex > rf.matchIndex[peer] {
-		rf.matchIndex[peer] = args.LastIncludedIndex
-	}
-	rf.maybeAdvanceCommit()
-	return rf.nextIndex[peer] <= rf.lastLogIndex()
-}
-
-// maybeAdvanceCommit advances commitIndex to the highest index replicated on
-// a majority, restricted to entries from the current term (§5.4.2).
-// Called with mu held.
 func (rf *Raft) maybeAdvanceCommit() {
-	matches := make([]uint64, 0, len(rf.peers))
-	for _, p := range rf.peers {
-		matches = append(matches, rf.matchIndex[p])
+	index := rf.majority(rf.lastLogIndex(), func(p *peerState) uint64 { return p.match })
+	if index <= rf.commitIndex {
+		return
 	}
-	sort.Slice(matches, func(i, j int) bool { return matches[i] > matches[j] })
-	majorityMatch := matches[len(rf.peers)/2]
-
-	if majorityMatch > rf.commitIndex {
-		if term, ok := rf.termAt(majorityMatch); ok && term == rf.currentTerm {
-			rf.commitIndex = majorityMatch
-			rf.applyCond.Signal()
-			// Followers learn the new commit index on the next round.
-			for _, c := range rf.replicateCond {
-				c.Signal()
-			}
-		}
+	if term, ok := rf.termAt(index); !ok || term != rf.currentTerm {
+		return
 	}
+	rf.commitIndex = index
+	rf.emit(EventCommit, index, 0, "")
+	rf.applyCond.Signal()
+	rf.completeReads()
+	rf.wakeReplicators()
 }
 
 // --- Apply loop ---
+
+func (rf *Raft) deliver(msg ApplyMsg) bool {
+	select {
+	case rf.applyCh <- msg:
+		return true
+	case <-rf.done:
+		return false
+	}
+}
 
 func (rf *Raft) applier() {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	for !rf.killed {
+		if msg := rf.pendingSnapshot; msg != nil {
+			rf.pendingSnapshot = nil
+			rf.mu.Unlock()
+			ok := rf.deliver(*msg)
+			rf.mu.Lock()
+			if !ok {
+				return
+			}
+			rf.lastApplied = max(rf.lastApplied, msg.SnapshotIndex)
+			continue
+		}
 		if rf.lastApplied >= rf.commitIndex {
 			rf.applyCond.Wait()
 			continue
 		}
-		// Copy the committed-but-unapplied window, then deliver unlocked.
-		start := rf.lastApplied + 1
-		if start < rf.firstLogIndex() {
-			// A snapshot moved the floor; the snapshot ApplyMsg covers it.
-			rf.lastApplied = rf.lastSnapshotIndex
-			continue
-		}
-		entries := make([]Entry, 0, rf.commitIndex-rf.lastApplied)
-		for idx := start; idx <= rf.commitIndex; idx++ {
-			entries = append(entries, rf.log[idx-rf.firstLogIndex()])
-		}
+
+		from := rf.lastApplied + 1 - rf.firstLogIndex()
+		to := min(rf.commitIndex+1-rf.firstLogIndex(), from+maxApplyWindow)
+		entries := append([]Entry(nil), rf.log[from:to]...)
 
 		rf.mu.Unlock()
-		for _, e := range entries {
-			rf.applyCh <- ApplyMsg{
+		ok := true
+		for i := 0; ok && i < len(entries); i++ {
+			ok = rf.deliver(ApplyMsg{
 				CommandValid: true,
-				Command:      e.Data,
-				CommandIndex: e.Index,
-				CommandTerm:  e.Term,
-			}
+				Command:      entries[i].Data,
+				CommandIndex: entries[i].Index,
+				CommandTerm:  entries[i].Term,
+			})
 		}
 		rf.mu.Lock()
-
-		if start+uint64(len(entries))-1 > rf.lastApplied {
-			rf.lastApplied = start + uint64(len(entries)) - 1
+		if !ok {
+			return
 		}
+		rf.lastApplied = entries[len(entries)-1].Index
 	}
 }

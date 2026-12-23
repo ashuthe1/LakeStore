@@ -43,10 +43,10 @@ func freePorts(t *testing.T, n int) []string {
 }
 
 type testCluster struct {
-	t     *testing.T
-	dir   string
-	peers map[uint64]string
-	nodes map[uint64]*Node
+	t                 *testing.T
+	dir               string
+	peers             map[uint64]string
+	nodes             map[uint64]*Node
 	snapshotThreshold uint64
 }
 
@@ -56,16 +56,17 @@ func startCluster(t *testing.T, n int) *testCluster {
 
 func startClusterOpts(t *testing.T, n int, snapThreshold uint64) *testCluster {
 	t.Helper()
+	t.Parallel()
 	addrs := freePorts(t, n)
 	peers := make(map[uint64]string)
 	for i := 0; i < n; i++ {
 		peers[uint64(i+1)] = addrs[i]
 	}
 	c := &testCluster{
-		t:     t,
-		dir:   t.TempDir(),
-		peers: peers,
-		nodes: make(map[uint64]*Node),
+		t:                 t,
+		dir:               t.TempDir(),
+		peers:             peers,
+		nodes:             make(map[uint64]*Node),
 		snapshotThreshold: snapThreshold,
 	}
 	for id := range peers {
@@ -371,6 +372,7 @@ func TestClusterSnapshotCatchUp(t *testing.T) {
 }
 
 func TestInspectorEndpoints(t *testing.T) {
+	t.Parallel()
 	// Single-node cluster (majority of 1) with the debug server enabled.
 	addrs := freePorts(t, 2)
 	peers := map[uint64]string{1: addrs[0]}
@@ -422,8 +424,8 @@ func TestInspectorEndpoints(t *testing.T) {
 			CommitIndex uint64 `json:"commit_index"`
 		} `json:"raft"`
 		RaftLog []struct {
-			Index uint64 `json:"index"`
-			Noop  bool   `json:"noop"`
+			Index uint64                     `json:"index"`
+			Noop  bool                       `json:"noop"`
 			Ops   []struct{ Op, Key string } `json:"ops"`
 		} `json:"raft_log_decoded"`
 		Engine struct {

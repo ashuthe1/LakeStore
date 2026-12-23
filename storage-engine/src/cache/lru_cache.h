@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../sstable/block.h"
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -21,8 +22,11 @@ struct CacheKey {
 
 struct CacheKeyHasher {
     std::size_t operator()(const CacheKey& k) const {
-        // Simple hash combining file_number and offset
-        return std::hash<uint64_t>()(k.file_number) ^ (std::hash<uint64_t>()(k.offset) << 1);
+        // std::hash is the identity on libc++, which would send every block of
+        // a file with regular offsets to the same shard.
+        uint64_t h = k.file_number * 0x9E3779B97F4A7C15ULL + k.offset;
+        h = (h ^ (h >> 32)) * 0xD6E8FEB86659FD93ULL;
+        return static_cast<std::size_t>(h ^ (h >> 32));
     }
 };
 
@@ -75,6 +79,8 @@ public:
     
     size_t TotalCharge() const;
     size_t Capacity() const { return capacity_; }
+    uint64_t Hits() const { return hits_.load(std::memory_order_relaxed); }
+    uint64_t Misses() const { return misses_.load(std::memory_order_relaxed); }
 
 private:
     static constexpr int kNumShards = 16;
@@ -86,6 +92,8 @@ private:
 
     size_t capacity_;
     std::vector<std::unique_ptr<LRUCacheShard>> shards_;
+    std::atomic<uint64_t> hits_{0};
+    std::atomic<uint64_t> misses_{0};
 };
 
 } // namespace lakestore

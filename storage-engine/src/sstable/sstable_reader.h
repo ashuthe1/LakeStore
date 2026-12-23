@@ -5,6 +5,7 @@
 #include "bloom_filter.h"
 #include "../options.h"
 #include "../iterator.h"
+#include <atomic>
 #include <string>
 #include <memory>
 
@@ -12,10 +13,15 @@ namespace lakestore {
 
 class LRUCache; // Forward declaration so we don't need to include the full cache header
 
+struct ReadStats {
+    std::atomic<uint64_t> bloom_checks{0};
+    std::atomic<uint64_t> bloom_skips{0};
+};
+
 struct ReadOptions {
-    bool verify_checksums = false;
     bool fill_cache = true;
     LRUCache* block_cache = nullptr;
+    ReadStats* stats = nullptr;
 };
 
 // Result of probing a single SSTable for a key. A tombstone is authoritative:
@@ -41,6 +47,8 @@ public:
     // The reader must outlive the iterator; use TableCache/shared_ptr pinning.
     Iterator* NewIterator(const ReadOptions& opts) const;
 
+    bool MayContain(const Slice& user_key) const;
+
     uint64_t FileSize() const { return file_size_; }
     uint64_t FileNumber() const { return file_number_; }
 
@@ -53,6 +61,8 @@ private:
     friend class TableIterator;
     SSTableReader() = default;
 
+    Status Corrupt(const std::string& what) const;
+    Status ReadRaw(uint64_t offset, uint64_t size, std::unique_ptr<char[]>* out) const;
     Status ReadBlock(uint64_t offset, size_t size, Block** block) const;
     // Cache-aware block fetch.
     Status GetBlock(const ReadOptions& opts, uint64_t offset, size_t size,
@@ -60,7 +70,8 @@ private:
 
     int fd_ = -1;
     uint64_t file_size_ = 0;
-    uint64_t file_number_ = 0; // Cache identification — must be unique per file
+    uint64_t file_number_ = 0;
+    bool checksummed_ = true;
 
     Block* index_block_ = nullptr;
     std::string filter_data_;

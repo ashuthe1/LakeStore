@@ -18,4 +18,19 @@ public:
     virtual Status status() const = 0;
 };
 
+class ErrorIterator : public Iterator {
+public:
+    explicit ErrorIterator(Status s) : status_(std::move(s)) {}
+    bool Valid() const override { return false; }
+    void SeekToFirst() override {}
+    void Seek(const Slice&) override {}
+    void Next() override {}
+    Slice key() const override { return Slice(); }
+    Slice value() const override { return Slice(); }
+    Status status() const override { return status_; }
+
+private:
+    Status status_;
+};
+
 } // namespace lakestore

@@ -2,36 +2,30 @@
 
 #include "../iterator.h"
 #include "../types.h"
-#include "../memtable/memtable.h"
-#include "../sstable/sstable_reader.h"
-#include "merging_iterator.h"
 #include <memory>
 #include <vector>
 
 namespace lakestore {
 
-// Wraps a merged internal iterator (memtables + SSTables, encoded internal
-// keys) and exposes the USER view at a fixed snapshot: newest visible version
-// per user key, tombstones and stale versions skipped.
-//
-// Also pins everything the underlying iterators reference: the memtables and
-// the version stay alive for the iterator's lifetime, and SSTable readers are
-// pinned inside their TableIterators.
+// The user's view of a merged internal iterator at a fixed snapshot: the
+// newest visible version of each key, with tombstones skipped. `pins` keeps
+// the memtables and the version (and so its files) alive.
 class DBIter : public Iterator {
 public:
     DBIter(Iterator* internal_iter, SequenceNumber snapshot,
            std::vector<std::shared_ptr<const void>> pins)
-        : iter_(internal_iter), snapshot_(snapshot), pins_(std::move(pins)) {}
+        : pins_(std::move(pins)), iter_(internal_iter), snapshot_(snapshot) {}
 
     bool Valid() const override { return valid_; }
 
     void SeekToFirst() override {
+        has_last_ = false;
         iter_->SeekToFirst();
         FindNextUserEntry();
     }
 
     void Seek(const Slice& target) override {
-        // Seek to the newest visible version of `target`.
+        has_last_ = false;
         InternalKey ik;
         ik.user_key = target.ToString();
         ik.seq = snapshot_;
@@ -52,45 +46,33 @@ public:
     Status status() const override { return iter_->status(); }
 
 private:
-    // Advance to the next user key whose newest visible version is a value.
     void FindNextUserEntry() {
         valid_ = false;
-        while (iter_->Valid()) {
-            InternalKey ik = InternalKey::Decode(iter_->key());
+        for (; iter_->Valid(); iter_->Next()) {
+            Slice internal = iter_->key();
+            Slice user_key = ExtractUserKey(internal);
+            uint64_t tag = ExtractTag(internal);
 
-            // Invisible to this snapshot: a newer write than our read point.
-            if (ik.seq > snapshot_) {
-                iter_->Next();
-                continue;
-            }
-            // An older duplicate of a user key we already resolved.
-            if (ik.user_key == last_emitted_or_skipped_ && has_last_) {
-                iter_->Next();
-                continue;
-            }
+            if ((tag >> 8) > snapshot_) continue;
+            if (has_last_ && user_key == Slice(user_key_)) continue;
 
-            // Newest visible version of a NEW user key.
             has_last_ = true;
-            last_emitted_or_skipped_ = ik.user_key;
-            if (ik.type == kTypeDeletion) {
-                iter_->Next();
-                continue; // Deleted — skip all remaining versions too.
-            }
+            user_key_.assign(user_key.data, user_key.size);
+            if (static_cast<ValueType>(tag & 0xff) == kTypeDeletion) continue;
 
-            user_key_ = ik.user_key;
-            value_ = iter_->value().ToString();
+            Slice v = iter_->value();
+            value_.assign(v.data, v.size);
             valid_ = true;
             return;
         }
     }
 
+    std::vector<std::shared_ptr<const void>> pins_;
     std::unique_ptr<Iterator> iter_;
     SequenceNumber snapshot_;
-    std::vector<std::shared_ptr<const void>> pins_;
 
     bool valid_ = false;
     bool has_last_ = false;
-    std::string last_emitted_or_skipped_;
     std::string user_key_;
     std::string value_;
 };

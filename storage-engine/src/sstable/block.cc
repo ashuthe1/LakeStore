@@ -36,8 +36,9 @@ void Block::Iterator::ParseNextKey() {
     p = GetVarint32Ptr(p, limit, &shared);
     if (p) p = GetVarint32Ptr(p, limit, &non_shared);
     if (p) p = GetVarint32Ptr(p, limit, &value_length);
-    if (p == nullptr || shared > key_.size()) {
-        valid_ = false; // Corrupt entry
+    if (p == nullptr || shared > key_.size() ||
+        static_cast<uint64_t>(non_shared) + value_length > static_cast<uint64_t>(limit - p)) {
+        valid_ = false;
         return;
     }
 

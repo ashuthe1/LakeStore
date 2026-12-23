@@ -56,6 +56,7 @@ add_executable(lakestore_test
     tests/db_test.cc
     tests/db_disk_test.cc
     tests/components_test.cc
+    tests/regression_test.cc
 )
 target_link_libraries(lakestore_test PRIVATE lakestore_lib gtest_main)
 

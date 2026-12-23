@@ -1,14 +1,10 @@
-// Read-only introspection for the inspector UI / debugging: serializes the
-// engine's internal state (memtables, levels, files, caches, stats) and
-// decodes on-disk files (WAL records, MANIFEST edits; SSTable structure
-// lives in sstable_reader.cc). Deliberately zero impact on the normal data
-// path: it uses the same snapshot mechanisms as reads (shared_ptr pins),
-// never takes the mutex for longer than a pointer copy, opens files
-// strictly read-only, and bypasses the block cache.
+// Read-only introspection for the inspector UI. Pins a view the same way
+// reads do and builds the JSON without holding the mutex.
 #include "db_impl.h"
 #include "db_iter.h"
 #include "../util/coding.h"
 #include "../util/json_builder.h"
+#include <algorithm>
 #include <filesystem>
 
 namespace lakestore {
@@ -16,7 +12,6 @@ namespace lakestore {
 namespace {
 
 constexpr size_t kMaxValuePreview = 128;  // bytes of a value shown per entry
-constexpr size_t kMaxMemEntries = 2000;   // memtable entries listed
 constexpr size_t kMaxSSTEntries = 5000;   // SSTable entries listed per dump
 constexpr size_t kMaxWALRecords = 2000;   // WAL records listed per dump
 
@@ -40,23 +35,22 @@ void AppendEntry(std::string* out, const Slice& encoded_key, const Slice& value)
     out->append("}");
 }
 
-void AppendMemTableJSON(std::string* out, const MemTable* mem) {
+void AppendMemTableJSON(std::string* out, const MemTable* mem, size_t max_entries) {
+    size_t total = mem->NumEntries();
     out->append("{");
     json::KV(out, "memory_bytes", mem->ApproximateMemoryUsage());
     out->append(",\"entries\":[");
     std::unique_ptr<Iterator> it(mem->NewIterator());
-    size_t count = 0;
-    for (it->SeekToFirst(); it->Valid(); it->Next()) {
-        if (count < kMaxMemEntries) {
-            if (count > 0) out->append(",");
-            AppendEntry(out, it->key(), it->value());
-        }
-        count++;
+    size_t listed = 0;
+    if (max_entries > 0) it->SeekToFirst();
+    for (; listed < max_entries && it->Valid(); it->Next()) {
+        if (listed++ > 0) out->append(",");
+        AppendEntry(out, it->key(), it->value());
     }
     out->append("],");
-    json::KV(out, "entry_count", count);
+    json::KV(out, "entry_count", total);
     out->append(",");
-    json::KVBool(out, "entries_capped", count > kMaxMemEntries);
+    json::KVBool(out, "entries_capped", total > listed);
     out->append("}");
 }
 
@@ -113,23 +107,21 @@ void AppendInternalKeyJSON(std::string* out, const char* name, const InternalKey
 
 } // namespace
 
-void DBImpl::DebugJSON(std::string* out) {
-    // Pin a consistent view exactly like Get() does, then build the JSON
-    // without holding the mutex.
-    std::shared_ptr<MemTable> mem;
-    std::shared_ptr<MemTable> imm;
-    std::shared_ptr<const Version> current;
-    SequenceNumber last_seq;
+void DBImpl::DebugJSON(std::string* out, size_t max_entries) {
+    ReadView view;
     uint64_t log_num, imm_log_num;
+    std::deque<Event> events;
+    std::string activity, error;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        mem = mem_;
-        imm = imm_;
-        current = current_version_;
-        last_seq = last_sequence_.load();
+        view = {mem_, imm_, current_version_, last_sequence_};
         log_num = log_file_number_;
         imm_log_num = imm_log_file_number_;
+        events = events_;
+        activity = bg_activity_;
+        if (!bg_error_.ok()) error = bg_error_.ToString();
     }
+    const auto& [mem, imm, current, last_seq] = view;
 
     out->clear();
     out->append("{");
@@ -147,6 +139,11 @@ void DBImpl::DebugJSON(std::string* out) {
     out->append(",");
     json::KV(out, "target_file_size", options_.target_file_size);
 
+    out->append(",");
+    json::KVStr(out, "background", Slice(activity));
+    out->append(",");
+    json::KVStr(out, "error", Slice(error));
+
     out->append(",\"stats\":{");
     json::KV(out, "memtable_flushes", stat_flushes_.load(std::memory_order_relaxed));
     out->append(",");
@@ -155,6 +152,19 @@ void DBImpl::DebugJSON(std::string* out) {
     json::KV(out, "write_stalls", stat_write_stalls_.load(std::memory_order_relaxed));
     out->append(",");
     json::KV(out, "compacted_bytes", stat_compacted_bytes_.load(std::memory_order_relaxed));
+    const std::pair<const char*, uint64_t> counters[] = {
+        {"user_bytes", stat_user_bytes_},
+        {"table_bytes_written", stat_table_bytes_},
+        {"gets", stat_gets_},
+        {"writes", stat_writes_},
+        {"write_groups", stat_write_groups_},
+        {"bloom_checks", read_stats_.bloom_checks},
+        {"bloom_skips", read_stats_.bloom_skips},
+    };
+    for (const auto& [name, value] : counters) {
+        out->append(",");
+        json::KV(out, name, value);
+    }
     out->append("}");
 
     out->append(",\"block_cache\":{");
@@ -162,6 +172,10 @@ void DBImpl::DebugJSON(std::string* out) {
         json::KV(out, "used_bytes", block_cache_->TotalCharge());
         out->append(",");
         json::KV(out, "capacity_bytes", block_cache_->Capacity());
+        out->append(",");
+        json::KV(out, "hits", block_cache_->Hits());
+        out->append(",");
+        json::KV(out, "misses", block_cache_->Misses());
     } else {
         json::KV(out, "used_bytes", 0);
         out->append(",");
@@ -170,10 +184,10 @@ void DBImpl::DebugJSON(std::string* out) {
     out->append("}");
 
     out->append(",\"memtable\":");
-    AppendMemTableJSON(out, mem.get());
+    AppendMemTableJSON(out, mem.get(), max_entries);
     out->append(",\"immutable_memtable\":");
     if (imm) {
-        AppendMemTableJSON(out, imm.get());
+        AppendMemTableJSON(out, imm.get(), max_entries);
     } else {
         out->append("null");
     }
@@ -216,7 +230,115 @@ void DBImpl::DebugJSON(std::string* out) {
         }
         out->append("]}");
     }
+    out->append("],\"events\":[");
+    bool first = true;
+    for (const Event& e : events) {
+        if (!first) out->append(",");
+        first = false;
+        out->append("{");
+        json::KV(out, "id", e.id);
+        out->append(",");
+        json::KV(out, "ts", static_cast<uint64_t>(e.ts_ms));
+        out->append(",");
+        json::KVStr(out, "type", Slice(e.type));
+        out->append(",\"detail\":");
+        out->append(e.detail);
+        out->append("}");
+    }
     out->append("]}");
+}
+
+// Replays the read path for one key and reports what each layer answered.
+void DBImpl::DebugGetJSON(const Slice& key, std::string* out) {
+    ReadView view = AcquireView();
+    LookupKey lkey(key, view.sequence);
+    std::string encoded = lkey.internal_key().Encode();
+
+    out->assign("{");
+    json::KVStr(out, "key", key);
+    out->append(",");
+    json::KV(out, "snapshot_seq", view.sequence);
+    out->append(",\"steps\":[");
+
+    bool first = true;
+    bool done = false;
+    std::string outcome = "not_found";
+    auto step = [&](const std::string& where, uint64_t file, const char* result) {
+        if (!first) out->append(",");
+        first = false;
+        out->append("{");
+        json::KVStr(out, "where", Slice(where));
+        out->append(",");
+        json::KV(out, "file", file);
+        out->append(",\"result\":\"");
+        out->append(result);
+        out->append("\"}");
+    };
+
+    std::string value;
+    auto probe_mem = [&](const char* where, const MemTable* mem) {
+        Status s;
+        if (!mem->Get(lkey, &value, &s)) {
+            step(where, 0, "miss");
+            return;
+        }
+        done = true;
+        outcome = s.ok() ? "found" : "deleted";
+        step(where, 0, s.ok() ? "hit" : "tombstone");
+    };
+    probe_mem("memtable", view.mem.get());
+    if (!done && view.imm) probe_mem("immutable", view.imm.get());
+
+    auto probe_file = [&](int level, const FileMetaData& f) {
+        std::string where = "L" + std::to_string(level);
+        if (key.compare(Slice(f.smallest.user_key)) < 0 ||
+            key.compare(Slice(f.largest.user_key)) > 0) {
+            step(where, f.number, "out_of_range");
+            return;
+        }
+        std::shared_ptr<SSTableReader> reader;
+        Status s = table_cache_->GetReader(f.number, &reader);
+        if (s.ok() && !reader->MayContain(key)) {
+            step(where, f.number, "bloom_skip");
+            return;
+        }
+        TableLookup result = TableLookup::kAbsent;
+        ReadOptions opts;
+        opts.fill_cache = false;
+        if (s.ok()) s = reader->Get(opts, Slice(encoded), &value, &result);
+        if (!s.ok()) {
+            done = true;
+            outcome = "error";
+            step(where, f.number, "error");
+        } else if (result == TableLookup::kAbsent) {
+            step(where, f.number, "bloom_false_positive");
+        } else {
+            done = true;
+            bool found = result == TableLookup::kFound;
+            outcome = found ? "found" : "deleted";
+            step(where, f.number, found ? "hit" : "tombstone");
+        }
+    };
+    const auto& l0 = view.version->Files(0);
+    for (auto it = l0.rbegin(); it != l0.rend() && !done; ++it) probe_file(0, *it);
+    for (int level = 1; level < kNumLevels && !done; level++) {
+        const FileMetaData* f = view.version->FindFileInLevel(level, key);
+        if (f != nullptr) {
+            probe_file(level, *f);
+        } else if (!view.version->Files(level).empty()) {
+            step("L" + std::to_string(level), 0, "no_file_covers_key");
+        }
+    }
+
+    out->append("],");
+    json::KVStr(out, "outcome", Slice(outcome));
+    if (outcome == "found") {
+        out->append(",");
+        json::KV(out, "value_len", value.size());
+        out->append(",");
+        json::KVStr(out, "value", Slice(value.data(), std::min(value.size(), kMaxValuePreview)));
+    }
+    out->append("}");
 }
 
 Status DBImpl::DebugSSTableJSON(uint64_t file_number, std::string* out) {

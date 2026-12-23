@@ -75,11 +75,17 @@ void lakestore_iter_next(lakestore_iterator_t* it);
 // Returned pointers are valid until the next mutation of the iterator.
 const char* lakestore_iter_key(const lakestore_iterator_t* it, size_t* len);
 const char* lakestore_iter_value(const lakestore_iterator_t* it, size_t* len);
+// Must be checked once the iterator turns invalid: NULL means it reached the
+// end, otherwise a malloc'd error string says why it stopped early.
+char* lakestore_iter_get_error(const lakestore_iterator_t* it);
 
 // --- Introspection (read-only, for debugging/inspection UIs) ---
 // Returns a malloc'd JSON document describing internal state (memtables,
 // levels, files, caches). Never fails. Free with lakestore_free.
-char* lakestore_debug_json(lakestore_t* db);
+// At most max_entries entries are listed per memtable.
+char* lakestore_debug_json(lakestore_t* db, size_t max_entries);
+// Explains which layers a lookup of key visits and what each one answers.
+char* lakestore_debug_get_json(lakestore_t* db, const char* key, size_t key_len);
 // Dumps the entries + physical structure of one SSTable as malloc'd JSON
 // into *json. Returns NULL on success or an error string.
 char* lakestore_debug_sst_json(lakestore_t* db, uint64_t file_number, char** json);

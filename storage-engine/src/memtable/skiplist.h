@@ -50,10 +50,19 @@ private:
         return node;
     }
 
+    uint32_t rnd_ = 0x9E3779B9u;
+
+    uint32_t NextRandom() {
+        rnd_ ^= rnd_ << 13;
+        rnd_ ^= rnd_ >> 17;
+        rnd_ ^= rnd_ << 5;
+        return rnd_ >> 8;
+    }
+
     int RandomHeight() {
         int height = 1;
         // P = 0.25 branching factor
-        while (height < kMaxHeight && (std::rand() % 4 == 0)) {
+        while (height < kMaxHeight && (NextRandom() % 4 == 0)) {
             height++;
         }
         return height;
