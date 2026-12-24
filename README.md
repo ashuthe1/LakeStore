@@ -242,61 +242,33 @@ refuses requests coming from other websites. For scripting:
 `GET /api/file?dir=engine|raft&name=`, `POST /api/op`, `POST /api/load`,
 `POST /api/storage`, `POST /api/fault`.
 
-## Benchmarking
+## Benchmarks
 
-### Storage engine (C++ microbenchmarks)
-
-```sh
-make bench            # = cd storage-engine/build && ./lakestore_bench
-```
-
-Suites and what they measure:
-
-| Benchmark | What it exercises | Result (Apple Silicon) |
+| | Throughput | p99 |
 |---|---|---|
-| `BM_Write_AsyncWAL` | WAL append + memtable insert | ~640K ops/s |
-| `BM_Write_SyncWAL` | + fsync per write | ~49K ops/s |
-| `BM_Write_InMemoryOnly` | pure SkipList (WAL off) | ~6.1M ops/s |
-| `BM_Read_MemTable_p99` | memtable point reads | ~4.9M ops/s, p99 0.33µs |
-| `BM_Read_SSTables_p99` | disk path: bloom→index→block+cache | ~2.2M ops/s, p99 0.67µs, warm cache |
-| `BM_Scan_FullDatabase` | merged iterator over memtable+SSTables | ~32M entries/s |
+| **Three-node cluster**, 64 clients | | |
+| Linearizable reads | 106K/s | 1.2 ms |
+| Replicated writes | 71K/s | 1.7 ms |
+| Replicated writes, full disk sync | 2.5K/s | 38 ms |
+| **Storage engine**, one thread | | |
+| Reads from memory | 5.2M/s | 0.29 µs |
+| Reads from SSTables, warm cache | 2.3M/s | 0.54 µs |
+| Writes, log on, no fsync | 645K/s | |
+| Writes, fsync each | 48K/s | |
 
-Median of 5 runs on a MacBook Air (M5, 16GB, on battery) at commit `b3c6e33`: one
-thread, ~10B keys, 13–23B values, elapsed time. The memtable reads are 100K keys
-in memory, the SSTable reads 200K keys.
-
-Useful flags: `./lakestore_bench --benchmark_filter=Read
---benchmark_min_time=2s --benchmark_repetitions=3`.
-
-### Cluster (end-to-end, replicated)
+Medians on a MacBook Air (M5, 16 GB). The three nodes and the clients share that one
+laptop, so there is no real network in between. By default writes use plain `fsync`,
+which on macOS can lose the latest ones in a power cut; the full sync row can't.
 
 ```sh
+make bench                                                # storage engine
 make cluster-up
-./bin/lakectl bench --n 20000 --concurrency 64                  # replicated writes
-./bin/lakectl bench --n 20000 --concurrency 64 --read           # linearizable reads
-./bin/lakectl bench --n 5000  --concurrency 1                   # single-client latency floor
+./bin/lakectl bench --n 100000 --concurrency 64           # replicated writes
+./bin/lakectl bench --n 100000 --concurrency 64 --read    # linearizable reads
 ```
 
-Reports throughput and p50/p95/p99/max latency. Reference numbers, 3 nodes
-and the clients on that same laptop, 100B values, median of 7 runs (3 for the last
-row):
-
-| Operation | Throughput | p50 | p99 |
-|---|---|---|---|
-| Replicated writes (64 clients) | ~66K ops/s | 0.8ms | 1.7ms |
-| Linearizable reads (64 clients) | ~92K ops/s | 0.6ms | 1.3ms |
-| Replicated writes, `LAKESTORE_FULLFSYNC=1` (64 clients) | ~2.3K ops/s | 27ms | 43ms |
-
-Write throughput comes from batching at two levels: concurrent client
-proposals coalesce into single Raft entries (one fsync + one replication
-round per batch), and the Raft log itself is an append-only file, not a
-rewritten blob. Watch it happen: run a bench and look at the raft log in
-the inspector — entries carrying dozens of PUTs each.
-
-Knobs that change the numbers: `--concurrency` (bigger batches),
-`LAKESTORE_FULLFSYNC=1` (power-loss-proof fsync, ~30× slower writes),
-`--engine-write-buffer` / `WRITE_BUFFER` (flush pressure), and
-`--snapshot-threshold` (raft log compaction frequency).
+[BENCHMARK.md](BENCHMARK.md) has the full results, the exact setup, and what the
+numbers don't show.
 
 ## Design notes & guarantees
 

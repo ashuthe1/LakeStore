@@ -87,9 +87,11 @@ with reopen). CI-worthy extras: the suite runs clean under ASan, UBSan and TSan.
 
 | Benchmark | Result |
 |---|---|
-| `BM_Write_AsyncWAL` | ~640K items/s |
-| `BM_Write_SyncWAL` | ~49K items/s |
-| `BM_Write_InMemoryOnly` | ~6.1M items/s |
-| `BM_Read_MemTable_p99` | ~4.9M items/s |
-| `BM_Read_SSTables_p99` | ~2.2M items/s (warm cache) |
-| `BM_Scan_FullDatabase` | ~32M entries/s |
+| `BM_Write_AsyncWAL` | ~645K items/s |
+| `BM_Write_SyncWAL` | ~48K items/s |
+| `BM_Write_InMemoryOnly` | ~6.5M items/s |
+| `BM_Read_MemTable_p99` | ~5.2M items/s |
+| `BM_Read_SSTables_p99` | ~2.3M items/s (warm cache) |
+| `BM_Scan_FullDatabase` | ~34M entries/s |
+
+One thread, median of 10 runs. Details in [BENCHMARK.md](../BENCHMARK.md).
