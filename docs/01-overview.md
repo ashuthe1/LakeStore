@@ -166,8 +166,9 @@ The full results and how they were measured are in [BENCHMARK.md](../BENCHMARK.m
 
 The cluster write number is the interesting one: a naive implementation
 (one fsync + one replication round *per command*) measured **169 ops/s**,
-with the full disk sync (`F_FULLFSYNC`). With that same sync, today's code does
-about 2,500 ops/s; plain `fsync`, the default now, accounts for the rest. Two
-changes made the difference in the code — an append-only Raft log (doc 03 §7) and
-command batching (doc 04 §5). Keep those in mind as you read; they're good case
-studies of where distributed-system performance actually comes from.
+with the full disk sync (`F_FULLFSYNC`) and about 16 clients. With that same sync,
+today's code does about 600 ops/s with 16 clients and 2,500 with 64; plain `fsync`,
+the default now, accounts for the rest. Two changes made the difference in the code:
+an append-only Raft log (doc 03 §7) and command batching (doc 04 §5). Keep those in
+mind as you read; they're good case studies of where distributed-system performance
+actually comes from.

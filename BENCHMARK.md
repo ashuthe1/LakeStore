@@ -91,9 +91,11 @@ leader's address, the slowest request was 2 to 6 ms.
   make the drive empty its own cache. `LAKESTORE_FULLFSYNC=1` does (`F_FULLFSYNC`),
   and makes replicated writes about 29 times slower.
 - **Compared with the first version.** It did 169 writes a second with the full sync, one
-  fsync and one round per write. With the same sync, today's code does about 2,500,
-  which is about 15 times faster. The 169 was noted during development; that version
-  isn't in the repository, so it can't be measured again.
+  fsync and one round per write. Its p50 of 93 ms means about 16 clients, so it
+  can't be compared with the 64-client row above. With 16 clients and the same sync,
+  today's code does about 600 (median of 5 runs of 2,000 writes), or roughly 3.5 times
+  as many. The 169 was noted during development; that version isn't in the repository,
+  so it can't be measured again.
 
 Settings that change the results: `--concurrency` (larger batches), `--value-size`,
 `WRITE_BUFFER` (how often memtables are flushed) and `SNAPSHOT_THRESHOLD` (how often

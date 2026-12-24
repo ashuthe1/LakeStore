@@ -146,8 +146,8 @@ every layer of a storage system.
 append, not a full-state rewrite.
 
 Result: **~71,000 writes/s, p50 0.8ms** with 64 clients, and ~106,000 linearizable
-reads/s. The 169 was with `F_FULLFSYNC`; with that same sync, today's code does about
-2,500 writes/s.
+reads/s. The 169 was with `F_FULLFSYNC` and about 16 clients (169/s × 93ms). With that
+same sync, today's code does about 600 writes/s with 16 clients and 2,500 with 64.
 
 The batching is easy to break by accident. Checking `raft.GetState()` for every
 incoming proposal looks harmless, but it waits for Raft's lock, which is held
